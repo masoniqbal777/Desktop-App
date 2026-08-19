@@ -1,0 +1,871 @@
+# @pptb/types
+
+TypeScript type definitions for Power Platform ToolBox APIs, plus a built-in CLI validator that checks your tool's `package.json` against the official review criteria before you publish to npm.
+
+- [@pptb/types](#pptbtypes)
+    - [Installation](#installation)
+    - [Tool Validation](#tool-validation)
+        - [Quick start](#quick-start)
+        - [CLI options](#cli-options)
+        - [What is validated](#what-is-validated)
+            - [pptb.config.json (optional)](#pptbconfigjson-optional)
+    - [Overview](#overview)
+    - [Usage](#usage)
+        - [Include all type definitions](#include-all-type-definitions)
+        - [Include specific API types](#include-specific-api-types)
+    - [ToolBox API Examples](#toolbox-api-examples)
+        - [Connections](#connections)
+        - [Utilities](#utilities)
+        - [Terminal Operations](#terminal-operations)
+        - [Events](#events)
+        - [Inter-Tool Invocation](#inter-tool-invocation)
+            - [Caller: launching another tool with prefill data](#caller-launching-another-tool-with-prefill-data)
+            - [Caller: tag-based capability discovery](#caller-tag-based-capability-discovery)
+            - [Caller: tag-based capability discovery](#caller-tag-based-capability-discovery-1)
+            - [Callee: reading prefill data and returning a result](#callee-reading-prefill-data-and-returning-a-result)
+            - [Declaring your invocation contract](#declaring-your-invocation-contract)
+    - [Dataverse API Examples](#dataverse-api-examples)
+        - [CRUD Operations](#crud-operations)
+        - [FetchXML Queries](#fetchxml-queries)
+        - [Metadata Operations](#metadata-operations)
+        - [Execute Actions/Functions](#execute-actionsfunctions)
+        - [Deploy Solutions](#deploy-solutions)
+    - [Power Platform API Examples](#power-platform-api-examples)
+        - [Using Power Apps API](#using-power-apps-api)
+        - [Using Power Automate API](#using-power-automate-api)
+        - [Using Environment Management API](#using-environment-management-api)
+        - [Using Governance API](#using-governance-api)
+        - [Available Categories](#available-categories)
+    - [API Reference](#api-reference)
+        - [ToolBox API (`window.toolboxAPI`)](#toolbox-api-windowtoolboxapi)
+            - [Connections](#connections-1)
+            - [Utils](#utils)
+            - [Terminal](#terminal)
+            - [Events](#events-1)
+            - [Invocation](#invocation)
+        - [Dataverse API (`window.dataverseAPI`)](#dataverse-api-windowdataverseapi)
+            - [CRUD Operations](#crud-operations-1)
+            - [Query Operations](#query-operations)
+            - [Metadata Operations](#metadata-operations-1)
+            - [Advanced Operations](#advanced-operations)
+        - [Power Platform API (`window.powerplatformAPI`)](#power-platform-api-windowpowerplatformapi)
+            - [Category Methods](#category-methods)
+        - [Security Notes](#security-notes)
+    - [Publishing the package to npm](#publishing-the-package-to-npm)
+    - [License](#license)
+
+## Installation
+
+```bash
+npm install --save-dev @pptb/types
+```
+
+## Tool Validation
+
+The `@pptb/types` package ships with a `pptb-validate` binary that validates your tool's `package.json` against the **same rules** used by the official Power Platform ToolBox review process. Running it before publishing helps you catch configuration problems early, reduces failed reviews, and avoids publishing unnecessary npm versions.
+
+### Quick start
+
+Add a script to your tool's `package.json`:
+
+```json
+{
+    "scripts": {
+        "validate": "pptb-validate"
+    }
+}
+```
+
+Then run:
+
+```bash
+npm run validate
+```
+
+You can also run it directly (no script entry needed once `@pptb/types` is installed):
+
+```bash
+npx pptb-validate
+```
+
+Or point it at a specific file:
+
+```bash
+npx pptb-validate path/to/package.json
+```
+
+### CLI options
+
+| Option              | Description                                                |
+| ------------------- | ---------------------------------------------------------- |
+| `--skip-url-checks` | Skip URL reachability checks (faster, works offline)       |
+| `--json`            | Print results as a JSON object (suitable for CI pipelines) |
+| `--help`, `-h`      | Show help information                                      |
+
+### What is validated
+
+The validator checks every field that the official review pipeline inspects:
+
+| Field                       | Required | Rules                                                                                                                                  |
+| --------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                      | ✅       | Must be a string                                                                                                                       |
+| `version`                   | ✅       | Must be a string                                                                                                                       |
+| `displayName`               | ✅       | Must be a string                                                                                                                       |
+| `description`               | ✅       | Must be a string                                                                                                                       |
+| `license`                   | ✅       | Must be one of the approved OSS licenses (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, GPL-2.0, GPL-3.0, LGPL-3.0, ISC, AGPL-3.0-only) |
+| `contributors`              | ✅       | Non-empty array; each entry needs a `name`                                                                                             |
+| `configurations.repository` | ✅       | Valid, reachable URL                                                                                                                   |
+| `configurations.readmeUrl`  | ✅       | Valid URL; must **not** be hosted on `github.com` (use `raw.githubusercontent.com`)                                                    |
+| `configurations.website`    | ❌       | Valid, reachable URL when provided                                                                                                     |
+| `configurations.funding`    | ❌       | Valid, reachable URL when provided                                                                                                     |
+| `icon`                      | ❌       | Relative path to a `.svg` file bundled under `dist/`; must not be an HTTP URL or an absolute path                                      |
+| `cspExceptions`             | ❌       | When present: must not be empty; only recognised directives; each directive must be a non-empty array                                  |
+| `features.multiConnection`  | ❌\*     | Required when `features` is present; must be `"required"`, `"optional"`, or `"none"`                                                   |
+| `features.minAPI`           | ❌       | Valid semver string when provided                                                                                                      |
+
+> \* Required only when the `features` object is present.
+
+#### pptb.config.json (optional)
+
+In addition to `package.json`, the validator automatically checks a `pptb.config.json` file if one is present in the same directory. This file declares tool-to-tool communication contracts and other PPTB-specific metadata.
+
+| Field                               | Required | Rules                                                                                                                                                       |
+| ----------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invocation.version`                | ✅\*\*   | Must be a valid **semantic version** string (e.g. `"1.0.0"`). Tool developers own this version and bump it when the invocation contract changes.            |
+| `invocation.capabilities`           | ❌       | Array of non-empty string tags (e.g. `["entity-picker"]`). Used by callers to discover this tool via `findToolsByCapability`.                               |
+| `invocation.prefill`                | ❌       | JSON-schema-style object describing data callers can pre-populate                                                                                           |
+| `invocation.prefill.properties`     | ❌       | Map of property names to `{ type?, enum?, items? }` descriptors                                                                                             |
+| `invocation.returnTopic`            | ❌       | JSON-schema-style object describing the data this tool returns to its caller                                                                                |
+| `invocation.returnTopic.properties` | ❌       | Map of property names to `{ type?, enum?, items? }` descriptors                                                                                             |
+| `agents`                            | ❌       | Top-level agent contract for external automation; when present, must include `version` and may include `invokable`, `modes`, `defaultMode`, and `timeoutMS` |
+| `agents.version`                    | ✅       | Must be a valid semantic version string (e.g. `1.0.0`)                                                                                                      |
+| `agents.invokable`                  | ❌       | Boolean indicating whether an external (non-PPTB) automation agent may launch this tool programmatically                                                    |
+| `agents.modes`                      | ❌       | Array of supported invocation modes (`"one-way"`, `"two-way"`)                                                                                              |
+| `agents.defaultMode`                | ❌       | Default mode when the agent does not request one explicitly                                                                                                 |
+| `agents.timeoutMS`                  | ❌       | Optional timeout hint in milliseconds for two-way calls                                                                                                     |
+
+> \*\* Required only when the `invocation` object is present.
+
+**Example `pptb.config.json`:**
+
+```json
+    "invocation": {
+        "version": "1.0.0",
+        "capabilities": ["entity-picker"],
+        "prefill": {
+            "properties": {
+                "entityName": { "type": "string" },
+                "attributes": { "type": "array", "items": { "type": "string" } }
+            }
+        },
+        "returnTopic": {
+            "properties": {
+                "result": { "type": "object" },
+                "status": { "type": "string", "enum": ["success", "cancelled", "error"] },
+                "error": { "type": "string" }
+            }
+        }
+    },
+    "agents": {
+        "version": "1.0.0",
+        "invokable": true,
+        "modes": ["one-way", "two-way"],
+        "defaultMode": "two-way",
+        "timeoutMS": 12000
+    }
+}
+```
+
+## Overview
+
+The `@pptb/types` package provides TypeScript definitions for three main APIs:
+
+1. **ToolBox API** (`window.toolboxAPI`) - Core platform features (connections, utilities, terminals, events)
+2. **Dataverse API** (`window.dataverseAPI`) - Microsoft Dataverse Web API operations
+3. **Power Platform API** (`window.powerplatformAPI`) - Power Platform Admin APIs with generic HTTP methods
+
+## Usage
+
+### Include all type definitions
+
+```typescript
+/// <reference types="@pptb/types" />
+
+// All APIs are now available
+const toolbox = window.toolboxAPI;
+const dataverse = window.dataverseAPI;
+const powerplatform = window.powerplatformAPI;
+```
+
+### Include specific API types
+
+```typescript
+// Only ToolBox API types
+/// <reference types="@pptb/types/toolboxAPI" />
+
+// Only Dataverse API types
+/// <reference types="@pptb/types/dataverseAPI" />
+
+// Only Power Platform API types
+/// <reference types="@pptb/types/powerplatformAPI" />
+```
+
+## ToolBox API Examples
+
+The ToolBox API provides organized namespaces for different functionality:
+
+### Connections
+
+```typescript
+// Get the active Dataverse connection
+const connection = await toolboxAPI.connections.getActiveConnection();
+if (connection) {
+    console.log("Connected to:", connection.url);
+    console.log("Environment:", connection.environment);
+}
+```
+
+### Utilities
+
+```typescript
+// Show a notification
+await toolboxAPI.utils.showNotification({
+    title: "Success",
+    body: "Operation completed successfully",
+    type: "success",
+    duration: 3000,
+});
+
+// Copy to clipboard
+await toolboxAPI.utils.copyToClipboard("Text to copy");
+
+// Save a file
+const filePath = await toolboxAPI.utils.saveFile("output.json", JSON.stringify(data, null, 2));
+if (filePath) {
+    console.log("File saved to:", filePath);
+}
+
+// Select a folder for exporting assets
+const targetFolder = await toolboxAPI.utils.selectPath({
+    type: "folder",
+    title: "Choose export directory",
+    defaultPath: "/Users/me/Downloads",
+});
+if (!targetFolder) {
+    console.log("User canceled folder selection");
+}
+
+// Get current theme
+const theme = await toolboxAPI.utils.getCurrentTheme();
+console.log("Current theme:", theme); // "light" or "dark"
+
+// Execute multiple operations in parallel
+const [account, contact, opportunities] = await toolboxAPI.utils.executeParallel(
+    dataverseAPI.retrieve("account", accountId, ["name"]),
+    dataverseAPI.retrieve("contact", contactId, ["fullname"]),
+    dataverseAPI.fetchXmlQuery(opportunityFetchXml),
+);
+console.log("All data fetched:", account, contact, opportunities);
+
+// Show loading screen during operations
+await toolboxAPI.utils.showLoading("Processing data...");
+try {
+    // Perform operations
+    await processData();
+} finally {
+    // Always hide loading
+    await toolboxAPI.utils.hideLoading();
+}
+```
+
+### Terminal Operations
+
+```typescript
+// Create a terminal (tool ID is automatically determined)
+const terminal = await toolboxAPI.terminal.create({
+    name: "My Terminal",
+    cwd: "/path/to/directory",
+});
+
+// Execute a command (most commands are allowed; shells and privilege-escalation tools are blocked)
+const result = await toolboxAPI.terminal.execute(terminal.id, "pac auth list");
+console.log("Exit code:", result.exitCode);
+console.log("Output:", result.output);
+
+// List all terminals for this tool
+const terminals = await toolboxAPI.terminal.list();
+
+// Close a terminal
+await toolboxAPI.terminal.close(terminal.id);
+```
+
+### Events
+
+```typescript
+// Subscribe to events
+toolboxAPI.events.on((event, payload) => {
+    console.log("Event:", payload.event, "Data:", payload.data);
+
+    switch (payload.event) {
+        case "connection:updated":
+            console.log("Connection updated:", payload.data);
+            break;
+        case "terminal:output":
+            console.log("Terminal output:", payload.data);
+            break;
+    }
+});
+
+// Get event history
+const history = await toolboxAPI.events.getHistory(10); // Last 10 events
+```
+
+### Inter-Tool Invocation
+
+Tools can launch one another and pass data between them using the `invocation` namespace.
+
+#### Caller: launching another tool with prefill data
+
+```typescript
+// Tool A – launches the entity-picker tool and waits for a selection
+// The callee automatically inherits this tool's FXS connection
+const result = await toolboxAPI.invocation.launchTool("@my-org/entity-picker", { entityName: "account", allowMultiSelect: false });
+
+if (result !== null) {
+    console.log("Selected record id:", (result as { selectedId: string }).selectedId);
+} else {
+    // User dismissed the picker (closed window or clicked "Return to Caller" banner)
+}
+```
+
+> **One-at-a-time**: only one active callee per caller is supported. A second `launchTool` call while a callee is open throws `"A callee invocation is already in progress"`.
+
+#### Caller: tag-based capability discovery
+
+```typescript
+// Find all installed tools that declare the "entity-picker" capability
+const pickers = await toolboxAPI.invocation.findToolsByCapability("entity-picker");
+if (pickers.length > 0) {
+    const picker = pickers[0] as { id: string };
+    const result = await toolboxAPI.invocation.launchTool(picker.id, { entityName: "account" });
+} else {
+    // User dismissed the picker (closed window or clicked "Return to Caller" banner)
+}
+```
+
+> **One-at-a-time**: only one active callee per caller is supported. A second `launchTool` call while a callee is open throws `"A callee invocation is already in progress"`.
+
+#### Caller: tag-based capability discovery
+
+```typescript
+// Find all installed tools that declare the "entity-picker" capability
+const pickers = await toolboxAPI.invocation.findToolsByCapability("entity-picker");
+if (pickers.length > 0) {
+    const picker = pickers[0] as { id: string };
+    const result = await toolboxAPI.invocation.launchTool(picker.id, { entityName: "account" });
+}
+```
+
+#### Callee: reading prefill data and returning a result
+
+```typescript
+// Tool B (@my-org/entity-picker) – reads the context provided by Tool A
+const ctx = await toolboxAPI.invocation.getLaunchContext();
+if (ctx) {
+    const entityName = ctx.entityName as string; // "account"
+    // … show records from entityName …
+
+    // When the user makes their selection:
+    await toolboxAPI.invocation.returnData({ selectedId: "a1b2c3...", selectedName: "Contoso" });
+    // PPTB automatically closes this window after delivering the result
+}
+```
+
+> **Tip:** A tool that was _not_ launched by another tool receives `null` from `getLaunchContext()`.  
+> Use this to show a standalone UI or redirect accordingly.
+
+> **Auto-close**: after calling `returnData`, PPTB automatically closes the callee window. The callee does **not** need to close itself.
+
+> **Banner early-return**: PPTB injects a "Return to [CallerToolName]" banner in the callee window. If the user clicks it before `returnData` is called, the caller's Promise resolves with `null` and the callee window is closed.
+
+#### Declaring your invocation contract
+
+Add a `pptb.config.json` alongside your `package.json` to tell callers what data you expect and return:
+
+```json
+{
+    "invocation": {
+        "version": "1.0.0",
+        "capabilities": ["entity-picker"],
+        "prefill": {
+            "properties": {
+                "entityName": { "type": "string" },
+                "allowMultiSelect": { "type": "boolean" }
+            }
+        },
+        "returnTopic": {
+            "properties": {
+                "selectedId": { "type": "string" },
+                "selectedName": { "type": "string" }
+            }
+        }
+    }
+}
+```
+
+Run `pptb-validate` to validate both `package.json` and `pptb.config.json` at once.
+
+## Dataverse API Examples
+
+The Dataverse API provides direct access to Microsoft Dataverse operations:
+
+### CRUD Operations
+
+```typescript
+// Create a record
+const result = await dataverseAPI.create("account", {
+    name: "Contoso Ltd",
+    emailaddress1: "info@contoso.com",
+    telephone1: "555-0100",
+});
+console.log("Created account ID:", result.id);
+
+// Retrieve a record
+const account = await dataverseAPI.retrieve("account", result.id, ["name", "emailaddress1", "telephone1"]);
+console.log("Account name:", account.name);
+
+// Update a record
+await dataverseAPI.update("account", result.id, {
+    name: "Updated Account Name",
+    description: "Updated description",
+});
+
+// Delete a record
+await dataverseAPI.delete("account", result.id);
+```
+
+### FetchXML Queries
+
+```typescript
+const fetchXml = `
+<fetch top="10">
+  <entity name="account">
+    <attribute name="name" />
+    <attribute name="emailaddress1" />
+    <filter>
+      <condition attribute="statecode" operator="eq" value="0" />
+    </filter>
+    <order attribute="name" />
+  </entity>
+</fetch>
+`;
+
+const result = await dataverseAPI.fetchXmlQuery(fetchXml);
+console.log(`Found ${result.value.length} records`);
+result.value.forEach((record) => {
+    console.log(record.name);
+});
+```
+
+### Metadata Operations
+
+```typescript
+// Get entity metadata
+const metadata = await dataverseAPI.getEntityMetadata("account");
+console.log("Display Name:", metadata.DisplayName?.LocalizedLabels[0]?.Label);
+console.log("Attributes:", metadata.Attributes?.length);
+
+// Get all entities
+const allEntities = await dataverseAPI.getAllEntitiesMetadata();
+console.log(`Total entities: ${allEntities.value.length}`);
+```
+
+### Execute Actions/Functions
+
+```typescript
+// Execute WhoAmI function
+const whoAmI = await dataverseAPI.execute({
+    operationName: "WhoAmI",
+    operationType: "function",
+});
+console.log("User ID:", whoAmI.UserId);
+
+// Execute bound action
+const result = await dataverseAPI.execute({
+    entityName: "account",
+    entityId: accountId,
+    operationName: "CalculateRollupField",
+    operationType: "action",
+    parameters: {
+        FieldName: "total_revenue",
+    },
+});
+
+// Publish customizations for the active environment
+await dataverseAPI.publishCustomizations();
+
+// Publish only a specific table (in this case, the account table)
+await dataverseAPI.publishCustomizations("account");
+```
+
+### Deploy Solutions
+
+```typescript
+// Read solution file (returns Buffer/Uint8Array depending on runtime)
+const solutionFile = await toolboxAPI.fileSystem.readBinary("/path/to/MySolution.zip");
+
+// Deploy solution with default options (binary input is accepted)
+const result = await dataverseAPI.deploySolution(solutionFile);
+console.log("Solution deployment started. Import Job ID:", result.ImportJobId);
+
+// Deploy solution with custom options using the same binary payload
+const customResult = await dataverseAPI.deploySolution(solutionFile, {
+    publishWorkflows: true,
+    overwriteUnmanagedCustomizations: false,
+    skipProductUpdateDependencies: false,
+    convertToManaged: false,
+});
+console.log("Import Job ID:", customResult.ImportJobId);
+
+// Deploy with a specific import job ID using an explicitly encoded base64 string
+const importJobId = crypto.randomUUID();
+const base64Content = btoa(String.fromCharCode(...new Uint8Array(solutionFile)));
+const trackedResult = await dataverseAPI.deploySolution(base64Content, {
+    importJobId,
+    publishWorkflows: true,
+});
+console.log("Tracking import with job ID:", trackedResult.ImportJobId);
+
+// Track the import progress
+const status = await dataverseAPI.getImportJobStatus(result.ImportJobId);
+console.log("Import progress:", status.progress + "%");
+console.log("Started:", status.startedon);
+
+// Poll for completion
+async function waitForImport(importJobId: string) {
+    while (true) {
+        const status = await dataverseAPI.getImportJobStatus(importJobId);
+        console.log(`Progress: ${status.progress}%`);
+
+        if (status.completedon) {
+            console.log("Import completed at:", status.completedon);
+            if (status.data) {
+                console.log("Import details:", status.data);
+            }
+            break;
+        }
+
+        // Wait 2 seconds before checking again
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+}
+
+await waitForImport(result.ImportJobId);
+```
+
+> **Note:** `deploySolution` automatically supplies `PublishWorkflows` and `OverwriteUnmanagedCustomizations` with a default value of `false` when you do not specify them, aligning with Dataverse's ImportSolution requirements.
+
+## Power Platform API Examples
+
+The Power Platform API provides generic HTTP methods for all Power Platform Admin API categories:
+
+### Using Power Apps API
+
+```typescript
+// Get an admin app
+const app = await powerplatformAPI.PowerApps.Get("environments/{environmentId}/apps/{app}?api-version=2024-10-01");
+
+// List all apps in an environment
+const apps = await powerplatformAPI.PowerApps.Get("environments/{environmentId}/apps?api-version=2024-10-01");
+
+// Create a new app
+await powerplatformAPI.PowerApps.Post("environments/{environmentId}/apps?api-version=2024-10-01", {
+    name: "My App",
+    environmentId: "{environmentId}",
+});
+
+// Update an app
+await powerplatformAPI.PowerApps.Patch("environments/{environmentId}/apps/{appId}?api-version=2024-10-01", {
+    name: "Updated App Name",
+});
+
+// Delete an app
+await powerplatformAPI.PowerApps.Delete("environments/{environmentId}/apps/{appId}?api-version=2024-10-01");
+```
+
+### Using Power Automate API
+
+```typescript
+// List flows
+const flows = await powerplatformAPI.PowerAutomate.Get("environments/{environmentId}/flows?api-version=2024-10-01");
+
+// Get flow details
+const flow = await powerplatformAPI.PowerAutomate.Get("environments/{environmentId}/flows/{flowId}?api-version=2024-10-01");
+```
+
+### Using Environment Management API
+
+```typescript
+// List environments
+const environments = await powerplatformAPI.EnvironmentManagement.Get("environments?api-version=2024-10-01");
+
+// Get environment details
+const env = await powerplatformAPI.EnvironmentManagement.Get("environments/{environmentId}?api-version=2024-10-01");
+```
+
+### Using Governance API
+
+```typescript
+// Get governance data
+const data = await powerplatformAPI.Governance.Get("environments/{environmentId}/governance?api-version=2024-10-01");
+```
+
+### Available Categories
+
+The Power Platform API exposes the following categories, each with `Get`, `Post`, `Put`, `Patch`, and `Delete` methods:
+
+- **Analytics** - `https://api.powerplatform.com/analytics`
+- **AppManagement** - `https://api.powerplatform.com/appmanagement`
+- **Authorization** - `https://api.powerplatform.com/authorization`
+- **Connectivity** - `https://api.powerplatform.com/connectivity`
+- **CopilotStudio** - `https://api.powerplatform.com/copilotstudio`
+- **Dynamics** - `https://api.powerplatform.com/dynamics`
+- **EnvironmentManagement** - `https://api.powerplatform.com/environmentmanagement`
+- **Governance** - `https://api.powerplatform.com/governance`
+- **Licensing** - `https://api.powerplatform.com/licensing`
+- **PowerApps** - `https://api.powerplatform.com/powerapps`
+- **PowerAutomate** - `https://api.powerplatform.com/powerautomate`
+- **PowerPages** - `https://api.powerplatform.com/powerpages`
+- **ResourceQuery** - `https://api.powerplatform.com/resourcequery`
+- **UserManagement** - `https://api.powerplatform.com/usermanagement`
+- **WorkflowAgents** - `https://api.powerplatform.com/workflowagents`
+
+## API Reference
+
+The Power Platform ToolBox exposes three main APIs to tools:
+
+### ToolBox API (`window.toolboxAPI`)
+
+Core platform features organized into namespaces:
+
+#### Connections
+
+- **getActiveConnection()**: Promise<Connection | null>
+    - Returns the currently active connection or null if none is active
+    - Includes `enabledForPowerPlatformAPI` so tools can decide whether to use Power Platform API
+
+#### Utils
+
+- **showNotification(options: NotificationOptions)**: Promise<void>
+    - Displays a ToolBox notification. `options.type` supports `info | success | warning | error` and `duration` in ms (0 = persistent)
+
+- **copyToClipboard(text: string)**: Promise<void>
+    - Copies the provided text into the system clipboard
+
+- **saveFile(defaultPath: string, content: any)**: Promise<string | null>
+    - Opens a save dialog and writes the content. Returns the saved file path or null if canceled
+
+- **selectPath(options?: SelectPathOptions)**: Promise<string | null>
+    - Opens a native dialog to select either a file or folder (defaults to file)
+    - Supports custom titles, button labels, default paths, and filters when selecting files
+    - Returns the selected path or null if the user cancels
+
+- **getCurrentTheme()**: Promise<"light" | "dark">
+    - Returns the current UI theme setting
+
+- **executeParallel(...operations)**: Promise<T[]>
+    - Executes multiple async operations in parallel using Promise.all
+    - Accepts promises or functions that return promises as variadic arguments
+    - Returns an array of results in the same order as the operations
+    - Example:
+        ```typescript
+        const [account, contact, opportunities] = await toolboxAPI.utils.executeParallel(
+            dataverseAPI.retrieve("account", id1),
+            dataverseAPI.retrieve("contact", id2),
+            dataverseAPI.fetchXmlQuery(fetchXml),
+        );
+        ```
+
+#### Terminal
+
+- **create(options: TerminalOptions)**: Promise<Terminal>
+    - Creates a new terminal attached to the tool (tool ID is auto-determined)
+    - Uses the preferred shell specified via `TerminalOptions.shell` if it is installed on the machine, otherwise falls back to the system default shell
+
+- **execute(terminalId: string, command: string)**: Promise<TerminalCommandResult>
+    - Executes a command in the specified terminal and returns its result
+    - Only commands that are **not** on the blocked list are executed; blocked commands are shell interpreters (`bash`, `sh`, `powershell`, `cmd`, etc.) and privilege-escalation tools (`sudo`, `su`, `runas`, etc.)
+    - `npx --shell/-c` flags are blocked to prevent shell pivot via npx; unquoted command substitution (`$(…)` and backticks) is also rejected
+    - Compound commands using `&&`, `||`, `;`, or `|` are supported — each segment is individually validated against the blocklist
+
+- **close(terminalId: string)**: Promise<void>
+    - Closes the specified terminal
+
+- **get(terminalId: string)**: Promise<Terminal | undefined>
+    - Gets a single terminal by id, if it exists
+
+- **list()**: Promise<Terminal[]>
+    - Lists all terminals created by this tool
+
+- **setVisibility(terminalId: string, visible: boolean)**: Promise<void>
+    - Shows or hides the terminal UI for the specified terminal id
+
+#### Events
+
+- **getHistory(limit?: number)**: Promise<ToolBoxEventPayload[]>
+    - Returns recent ToolBox events for this tool, newest first. Use `limit` to cap the number of entries
+
+- **on(callback: (event: any, payload: ToolBoxEventPayload) => void)**: void
+    - Subscribes to ToolBox events
+    - Events available:
+        - `tool:loaded` - A tool has been loaded
+        - `tool:unloaded` - A tool has been unloaded
+        - `connection:created` - A new connection was created
+        - `connection:updated` - An existing connection was updated
+        - `connection:deleted` - A connection was deleted
+        - `notification:shown` - A notification was displayed
+        - `terminal:created` - A new terminal was created
+        - `terminal:closed` - A terminal was closed
+        - `terminal:output` - Terminal produced output
+        - `terminal:command:completed` - A terminal command finished executing
+        - `terminal:error` - A terminal error occurred
+
+- **off(callback: (event: any, payload: ToolBoxEventPayload) => void)**: void
+    - Removes a previously registered event listener
+
+#### Invocation
+
+- **getLaunchContext()**: Promise\<Record\<string, unknown\> | null\>
+    - Returns the prefill data passed by the tool that launched this tool, or `null` when not launched via inter-tool invocation
+
+- **returnData(returnData: Record\<string, unknown\>)**: Promise\<void\>
+    - Sends data back to the caller tool and signals completion; PPTB **automatically closes the callee window** after delivery; no-op if not launched by another tool
+
+- **launchTool(targetToolId, prefillData?, options?)**: Promise\<unknown\>
+    - Launches the specified tool, optionally with prefill data
+    - Returns a Promise that resolves with the data returned by the callee, or `null` if it closes without returning or the user clicks the "Return to Caller" banner
+    - The callee automatically inherits the caller's FXS connection; pass `options.primaryConnectionId` to override
+    - Only one active callee per caller is allowed; throws `"A callee invocation is already in progress"` if a callee is already open
+    - Pass `options.noReturn: true` for one-way "Send To" flows; the banner is suppressed entirely for the callee
+
+- **findToolsByCapability(tag: string)**: Promise\<unknown[]\>
+    - Returns all installed tools that declare the given capability tag in their `pptb.config.json`
+
+### Dataverse API (`window.dataverseAPI`)
+
+Complete HTTP client for interacting with Microsoft Dataverse:
+
+#### CRUD Operations
+
+- **create(entityLogicalName: string, record: Record<string, unknown>)**: Promise<{id: string, ...}>
+    - Creates a new record in Dataverse
+    - Returns the created record ID and any returned fields
+
+- **retrieve(entityLogicalName: string, id: string, columns?: string[])**: Promise<Record<string, unknown>>
+    - Retrieves a single record by ID
+    - Optional columns array to select specific fields
+
+- **update(entityLogicalName: string, id: string, record: Record<string, unknown>)**: Promise<void>
+    - Updates an existing record
+
+- **delete(entityLogicalName: string, id: string)**: Promise<void>
+    - Deletes a record
+
+#### Query Operations
+
+- **fetchXmlQuery(fetchXml: string)**: Promise<{value: Record<string, unknown>[], ...}>
+    - Executes a FetchXML query
+    - Returns object with value array containing matching records
+
+- **retrieveMultiple(fetchXml: string)**: Promise<{value: Record<string, unknown>[], ...}>
+    - Alias for fetchXmlQuery for backward compatibility
+
+#### Metadata Operations
+
+- **getEntityMetadata(entityLogicalName: string)**: Promise<EntityMetadata>
+    - Retrieves metadata for a specific entity
+
+- **getAllEntitiesMetadata()**: Promise<{value: EntityMetadata[]}>
+    - Retrieves metadata for all entities
+
+#### Advanced Operations
+
+- **execute(request: ExecuteRequest)**: Promise<Record<string, unknown>>
+    - Executes a Dataverse Web API action or function
+    - Supports both bound and unbound operations
+- **publishCustomizations(tableLogicalName?: string)**: Promise<void>
+    - Publishes pending customizations. When `tableLogicalName` is omitted it runs PublishAllXml; otherwise it publishes only the specified table.
+- **deploySolution(base64SolutionContent: string | ArrayBuffer | ArrayBufferView, options?: DeploySolutionOptions, connectionTarget?: "primary" | "secondary")**: Promise<{ImportJobId: string}>
+    - Deploys (imports) a solution to the Dataverse environment
+    - Accepts either a base64-encoded solution zip string or raw binary data (Buffer, ArrayBuffer, Uint8Array)
+    - Always supplies `PublishWorkflows` and `OverwriteUnmanagedCustomizations` booleans to Dataverse, defaulting to `false` when you omit them
+    - Supports optional parameters for customizing the import (publishWorkflows, overwriteUnmanagedCustomizations, skipProductUpdateDependencies, convertToManaged)
+    - Returns an ImportJobId for tracking the import progress
+- **getImportJobStatus(importJobId: string, connectionTarget?: "primary" | "secondary")**: Promise<Record<string, unknown>>
+    - Gets the status of a solution import job
+    - Returns import job details including progress, completion status, and error information
+    - Use to track the progress of a solution deployment initiated with deploySolution
+
+### Power Platform API (`window.powerplatformAPI`)
+
+Generic HTTP client for Power Platform Admin APIs covering all categories:
+
+#### Category Methods
+
+Each category (Analytics, AppManagement, Authorization, Connectivity, CopilotStudio, Dynamics, EnvironmentManagement, Governance, Licensing, PowerApps, PowerAutomate, PowerPages, ResourceQuery, UserManagement, WorkflowAgents) exposes:
+
+- **Get(path?, connectionTarget?, headers?)**: Promise<PowerPlatformResponse>
+    - Makes a GET request to the category endpoint
+    - Example: `powerplatformAPI.PowerApps.Get('environments/{environmentId}/apps/{app}?api-version=2024-10-01')`
+
+- **Post(path?, body?, connectionTarget?, headers?)**: Promise<PowerPlatformResponse>
+    - Makes a POST request to the category endpoint
+
+- **Put(path?, body?, connectionTarget?, headers?)**: Promise<PowerPlatformResponse>
+    - Makes a PUT request to the category endpoint
+
+- **Patch(path?, body?, connectionTarget?, headers?)**: Promise<PowerPlatformResponse>
+    - Makes a PATCH request to the category endpoint
+
+- **Delete(path?, connectionTarget?, headers?, body?)**: Promise<PowerPlatformResponse>
+    - Makes a DELETE request to the category endpoint
+
+Available categories and their base URLs:
+
+| Category              | Base URL                                              |
+| --------------------- | ----------------------------------------------------- |
+| Analytics             | `https://api.powerplatform.com/analytics`             |
+| AppManagement         | `https://api.powerplatform.com/appmanagement`         |
+| Authorization         | `https://api.powerplatform.com/authorization`         |
+| Connectivity          | `https://api.powerplatform.com/connectivity`          |
+| CopilotStudio         | `https://api.powerplatform.com/copilotstudio`         |
+| Dynamics              | `https://api.powerplatform.com/dynamics`              |
+| EnvironmentManagement | `https://api.powerplatform.com/environmentmanagement` |
+| Governance            | `https://api.powerplatform.com/governance`            |
+| Licensing             | `https://api.powerplatform.com/licensing`             |
+| PowerApps             | `https://api.powerplatform.com/powerapps`             |
+| PowerAutomate         | `https://api.powerplatform.com/powerautomate`         |
+| PowerPages            | `https://api.powerplatform.com/powerpages`            |
+| ResourceQuery         | `https://api.powerplatform.com/resourcequery`         |
+| UserManagement        | `https://api.powerplatform.com/usermanagement`        |
+| WorkflowAgents        | `https://api.powerplatform.com/workflowagents`        |
+
+### Security Notes
+
+- **Access Tokens**: Tools do NOT have direct access to access tokens. All Dataverse operations are authenticated automatically by the platform.
+- **Connection Context**: Tools only receive the connection URL, not sensitive credentials.
+- **Secure Storage**: All tokens and secrets are encrypted and managed by the platform.
+
+For detailed examples and best practices, see the [Dataverse API Documentation](../docs/DATAVERSE_API.md).
+
+## Publishing the package to npm
+
+This is an organization scoped package so use the following command to deploy to npm
+
+```bash
+npm publish --access public
+```
+
+## License
+
+GPL-3.0

@@ -1,0 +1,886 @@
+/**
+ * Marketplace management module
+ * Handles tool library, marketplace UI, and tool installation
+ */
+
+import { logError, logInfo, logWarn } from "../../common/logger";
+import type { Tool } from "../../common/types";
+import type { ToolDetail } from "../types/index";
+import { renderMarkdownToSafeHtml, wireExternalLinks } from "../utils/markdown";
+import { getUnsupportedBadgeTitle, getUnsupportedRequirement } from "../utils/toolCompatibility";
+import { applyToolIconMasks, escapeHtml, generateToolIconHtml } from "../utils/toolIconResolver";
+import { isMcpPreviewUiEnabled } from "./previewFeatureManagement";
+import { openLocalPageAsTab } from "./toolManagement";
+import { loadSidebarTools } from "./toolsSidebarManagement";
+
+interface InstalledTool {
+    id: string;
+    version: string;
+    name?: string;
+    mcpHeadlessEnabled?: boolean;
+}
+
+// Tool library loaded from registry
+let toolLibrary: ToolDetail[] = [];
+
+/**
+ * Get tool library
+ */
+export function getToolLibrary(): ToolDetail[] {
+    return toolLibrary;
+}
+
+/**
+ * Load tools library from registry
+ */
+export async function loadToolsLibrary(): Promise<void> {
+    try {
+        // Fetch tools from registry
+        const registryTools = await window.toolboxAPI.fetchRegistryTools();
+
+        // Map registry tools to the format expected by the UI
+        toolLibrary = (registryTools as Tool[]).map(
+            (tool) =>
+                ({
+                    id: tool.id,
+                    name: tool.name,
+                    description: tool.description,
+                    authors: tool.authors,
+                    categories: tool.categories,
+                    version: tool.version,
+                    icon: tool.icon,
+                    downloads: tool.downloads,
+                    rating: tool.rating,
+                    mau: tool.mau,
+                    readmeUrl: tool.readmeUrl,
+                    status: tool.status,
+                    repository: tool.repository,
+                    website: tool.website,
+                    createdAt: tool.createdAt, // Use createdAt for new tool detection
+                    minAPI: tool.minAPI, // Include min API version
+                    maxAPI: tool.maxAPI, // Include max API version
+                    isSupported: tool.isSupported, // Include compatibility status
+                    npmPackageName: tool.npmPackageName, // Include npm package name for pre-release detection
+                    mcpHeadlessEnabled: tool.mcpHeadlessEnabled,
+                }) as ToolDetail,
+        );
+
+        logInfo(`Loaded ${toolLibrary.length} tools from registry`);
+    } catch (error) {
+        logError("Failed to load tools from registry", error);
+        toolLibrary = [];
+        // Error will be shown in the marketplace UI
+    }
+}
+
+/**
+ * Load and display marketplace tools
+ */
+export async function loadMarketplace(): Promise<void> {
+    const marketplaceList = document.getElementById("marketplace-tools-list");
+    if (!marketplaceList) return;
+
+    // Check if toolLibrary is empty (failed to load from registry)
+    if (!toolLibrary || toolLibrary.length === 0) {
+        marketplaceList.innerHTML = `
+            <div class="empty-state">
+                <p>Unable to load tools from registry.</p>
+                <p class="empty-state-hint">Please check your internet connection and try again.</p>
+            </div>
+        `;
+        return;
+    }
+
+    // Get installed tools
+    const installedTools = await window.toolboxAPI.getAllTools();
+    const installedToolsMap = new Map((installedTools as InstalledTool[]).map((t) => [t.id, t]));
+
+    // Get display mode setting
+    const displayMode = ((await window.toolboxAPI.getSetting("toolDisplayMode")) as string) || "standard";
+    const versionInfo = await window.toolboxAPI.getVersionCompatibilityInfo().catch(() => null);
+
+    // Get filter and sort values
+    const searchInput = document.getElementById("marketplace-search-input") as HTMLInputElement | null;
+    const categoryFilter = document.getElementById("marketplace-category-filter") as HTMLSelectElement | null;
+    const authorFilter = document.getElementById("marketplace-author-filter") as HTMLSelectElement | null;
+    const newFilter = document.getElementById("marketplace-new-filter") as HTMLInputElement | null;
+    const mcpEnabledFilter = document.getElementById("marketplace-mcp-enabled-filter") as HTMLInputElement | null;
+    const mcpEnabledFilterRow = document.getElementById("marketplace-mcp-enabled-filter-row") as HTMLElement | null;
+    const sortSelect = document.getElementById("marketplace-sort-select") as HTMLSelectElement | null;
+    const mcpPreviewUiEnabled = isMcpPreviewUiEnabled();
+
+    if (mcpEnabledFilterRow) {
+        mcpEnabledFilterRow.style.display = mcpPreviewUiEnabled ? "" : "none";
+    }
+    if (!mcpPreviewUiEnabled && mcpEnabledFilter) {
+        mcpEnabledFilter.checked = false;
+    }
+
+    const searchTerm = searchInput?.value ? searchInput.value.toLowerCase() : "";
+    const selectedCategory = categoryFilter?.value || "";
+    const selectedAuthor = authorFilter?.value || "";
+    const showNewOnly = newFilter?.checked || false;
+    const showMcpEnabledOnly = mcpPreviewUiEnabled && (mcpEnabledFilter?.checked || false);
+    const deprecatedToolsVisibility = (await window.toolboxAPI.getSetting("deprecatedToolsVisibility")) || "hide-all";
+
+    // Update filter button indicator and one-click clear button visibility
+    const hasDropdownFilters = !!(selectedCategory || selectedAuthor || showNewOnly || showMcpEnabledOnly);
+    const marketplaceFilterBtn = document.getElementById("marketplace-filter-btn");
+    if (marketplaceFilterBtn) {
+        marketplaceFilterBtn.classList.toggle("has-active-filters", hasDropdownFilters);
+    }
+    const marketplaceFilterClearBtn = document.getElementById("marketplace-filter-clear-btn") as HTMLButtonElement | null;
+    if (marketplaceFilterClearBtn) {
+        marketplaceFilterClearBtn.style.display = hasDropdownFilters ? "flex" : "none";
+    }
+
+    // Get saved sort preference or default
+    const savedSort = await window.toolboxAPI.getSetting("marketplaceSort");
+    const sortOption = (sortSelect?.value as any) || savedSort || "name-asc";
+
+    // Set the dropdown value if we have a saved preference
+    if (sortSelect && savedSort && !sortSelect.value) {
+        sortSelect.value = savedSort as string;
+    }
+
+    // Populate filter dropdowns
+    populateMarketplaceFilters();
+
+    // Apply filters
+    let filteredTools = toolLibrary.filter((t) => {
+        // Search filter
+        if (searchTerm) {
+            const haystacks: string[] = [t.name || "", t.description || ""];
+            if (t.authors && t.authors.length) haystacks.push(t.authors.join(", "));
+            if (t.categories && t.categories.length) haystacks.push(t.categories.join(", "));
+            if (!haystacks.some((h) => h.toLowerCase().includes(searchTerm))) {
+                return false;
+            }
+        }
+
+        const toolIsNew = isToolNew(t);
+
+        // Category filter
+        if (selectedCategory && (!t.categories || !t.categories.includes(selectedCategory))) {
+            return false;
+        }
+
+        // Author filter
+        if (selectedAuthor && (!t.authors || !t.authors.includes(selectedAuthor))) {
+            return false;
+        }
+
+        // New tools filter
+        if (showNewOnly && !toolIsNew) {
+            return false;
+        }
+
+        // MCP enabled filter
+        if (showMcpEnabledOnly && t.mcpHeadlessEnabled !== true) {
+            return false;
+        }
+
+        // Deprecated filter
+        if (t.status === "deprecated") {
+            if (deprecatedToolsVisibility === "hide-all" || deprecatedToolsVisibility === "show-installed") {
+                return false;
+            }
+        }
+
+        return true;
+    });
+
+    // Sort tools based on selected option
+    filteredTools = filteredTools.sort((a, b) => {
+        switch (sortOption) {
+            case "name-asc":
+                return a.name.localeCompare(b.name);
+            case "name-desc":
+                return b.name.localeCompare(a.name);
+            case "popularity":
+                // Sort by MAU (Monthly Active Users) - higher is better
+                return (b.mau || 0) - (a.mau || 0);
+            case "rating":
+                // Sort by rating - higher is better
+                return (b.rating || 0) - (a.rating || 0);
+            case "downloads":
+                // Sort by downloads - higher is better
+                return (b.downloads || 0) - (a.downloads || 0);
+            default:
+                return a.name.localeCompare(b.name);
+        }
+    });
+
+    // Show empty state if no tools match the search
+    if (filteredTools.length === 0) {
+        const hasSearchTerm = searchTerm.length > 0;
+        const hasActiveFilters = hasSearchTerm || selectedCategory || selectedAuthor || showNewOnly || showMcpEnabledOnly;
+        const emptyMessage = hasSearchTerm ? "Try a different search term." : hasActiveFilters ? "No tools match the current filters." : "Check back later for new tools.";
+        marketplaceList.innerHTML = `
+            <div class="empty-state">
+                <p>No matching tools</p>
+                <p class="empty-state-hint">${emptyMessage}</p>
+                ${hasActiveFilters ? '<a href="#" class="empty-state-link" id="marketplace-clear-filters-link">Clear all filters</a>' : ""}
+            </div>
+        `;
+
+        // Add event listener for clear filters link
+        if (hasActiveFilters) {
+            const clearFiltersLink = document.getElementById("marketplace-clear-filters-link");
+            if (clearFiltersLink) {
+                clearFiltersLink.addEventListener("click", (e) => {
+                    e.preventDefault();
+                    clearMarketplaceFilters();
+                });
+            }
+        }
+        return;
+    }
+
+    marketplaceList.innerHTML = filteredTools
+        .map((tool) => {
+            const isInstalled = installedToolsMap.has(tool.id);
+            const isDarkTheme = document.body.classList.contains("dark-theme");
+            const mcpIconPath = isDarkTheme ? "icons/dark/mcp.svg" : "icons/light/mcp.svg";
+            const mcpHeadlessEnabled = mcpPreviewUiEnabled && tool.mcpHeadlessEnabled === true;
+            const mcpBadgeHtml = mcpHeadlessEnabled
+                ? `<span class="tool-mcp-headless-badge" title="MCP headless enabled" aria-label="MCP headless enabled"><img src="${mcpIconPath}" alt="" aria-hidden="true" /><span>MCP</span></span>`
+                : "";
+            const compactTagsClass = mcpHeadlessEnabled ? "marketplace-item-top-tags has-mcp-badge" : "marketplace-item-top-tags";
+
+            // Check if tool is new (created within last 7 days)
+            const isNewTool = isToolNew(tool);
+
+            // Show all categories for this tool
+            const categoriesHtml = tool.categories && tool.categories.length ? tool.categories.map((t) => `<span class="tool-tag">${t}</span>`).join("") : "";
+            const isDeprecated = tool.status === "deprecated";
+            const isUnsupported = tool.isSupported === false;
+            const unsupportedRequirement = getUnsupportedRequirement(tool, versionInfo);
+            const deprecatedBadgeHtml = isDeprecated ? '<span class="marketplace-item-deprecated-badge">Deprecated</span>' : "";
+            const unsupportedBadgeHtml = isUnsupported ? `<span class="marketplace-item-unsupported-badge" title="${getUnsupportedBadgeTitle(unsupportedRequirement)}">Not Supported</span>` : "";
+            const newBadgeHtml = isNewTool ? '<span class="marketplace-item-new-badge">NEW</span>' : "";
+            const analyticsHtml = `<div class="marketplace-analytics-left">
+                ${tool.downloads !== undefined ? `<span class="marketplace-metric" title="Downloads">⬇ ${tool.downloads}</span>` : ""}
+                ${tool.rating !== undefined ? `<span class="marketplace-metric" title="Rating">⭐ ${tool.rating.toFixed(1)}</span>` : ""}
+                ${tool.mau !== undefined ? `<span class="marketplace-metric" title="Monthly Active Users">👥 ${tool.mau}</span>` : ""}
+            </div>`;
+            const authorsDisplay = `by ${tool.authors && tool.authors.length ? tool.authors.join(", ") : ""}`;
+
+            // Icon handling using utility function
+            const defaultToolIcon = isDarkTheme ? "icons/dark/tool-default.svg" : "icons/light/tool-default.svg";
+            const toolIconHtml = generateToolIconHtml(tool.id, tool.icon, tool.name, defaultToolIcon);
+            const defaultInstallIcon = isDarkTheme ? "icons/dark/install.svg" : "icons/light/install.svg";
+
+            // Render based on display mode
+            if (displayMode === "compact") {
+                // Compact mode: icon, name, version, author only
+                return `
+        <div class="marketplace-item-pptb marketplace-item-compact ${isInstalled ? "installed" : ""} ${isDeprecated ? "deprecated" : ""} ${isUnsupported ? "unsupported" : ""}" data-tool-id="${tool.id}">
+            <div class="marketplace-item-header-pptb">
+                <span class="marketplace-item-icon-pptb">${toolIconHtml}</span>
+                <div class="marketplace-item-info-pptb">
+                    <div class="marketplace-item-name-pptb">
+                        ${tool.name}
+                    </div>
+                    <div class="marketplace-item-version-pptb">v${tool.version}</div>
+                </div>
+                <div class="marketplace-item-header-right-pptb">
+                    ${
+                        isInstalled
+                            ? '<span class="marketplace-item-installed-icon" title="Installed">✓</span>'
+                            : `<button class="install-button" data-action="install" data-tool-id="${tool.id}" aria-label="Install ${tool.name}" title="Install ${tool.name}" ${isUnsupported ? "disabled" : ""}>
+                            <img width="18" height="18" src="${defaultInstallIcon}" alt="" aria-hidden="true" /></button>`
+                    }
+                </div>
+            </div>
+            <div class="marketplace-item-author-pptb">${authorsDisplay}</div>
+            <div class="${compactTagsClass}">${mcpBadgeHtml}</div>
+        </div>
+    `;
+            }
+
+            // Standard mode: full details
+            return `
+        <div class="marketplace-item-pptb ${isInstalled ? "installed" : ""} ${isDeprecated ? "deprecated" : ""} ${isUnsupported ? "unsupported" : ""}" data-tool-id="${tool.id}">
+            <div class="marketplace-item-header-pptb">
+                <span class="marketplace-item-icon-pptb">${toolIconHtml}</span>
+                <div class="marketplace-item-info-pptb">
+                    <div class="marketplace-item-name-pptb">
+                        ${tool.name}
+                    </div>
+                    <div class="marketplace-item-version-pptb">v${tool.version}</div>
+                </div>
+                <div class="marketplace-item-header-right-pptb">
+                    ${
+                        isInstalled
+                            ? '<span class="marketplace-item-installed-icon" title="Installed">✓</span>'
+                            : `<button class="install-button" data-action="install" data-tool-id="${tool.id}" aria-label="Install ${tool.name}" title="Install ${tool.name}" ${isUnsupported ? "disabled" : ""}>
+                            <img width="18" height="18" src="${defaultInstallIcon}" alt="" aria-hidden="true" /></button>`
+                    }
+                </div>
+            </div>
+            <div class="marketplace-item-description-pptb">${tool.description}</div>
+            <div class="marketplace-item-author-pptb">${authorsDisplay}</div>
+            <div class="marketplace-item-footer-pptb">
+                ${analyticsHtml}
+            </div>
+            <div class="marketplace-item-top-tags">${mcpBadgeHtml}${newBadgeHtml}${categoriesHtml}${deprecatedBadgeHtml}${unsupportedBadgeHtml}</div>
+        </div>
+    `;
+        })
+        .join("");
+
+    // Ensure SVG mask icons are initialized (theme-aware icons via currentColor)
+    applyToolIconMasks(marketplaceList);
+
+    // Add click handlers for marketplace items to open detail view
+    marketplaceList.querySelectorAll(".marketplace-item-pptb").forEach((item) => {
+        item.addEventListener("click", (e) => {
+            const target = e.target as HTMLElement;
+            // Don't open detail if clicking a button
+            if (target.tagName === "BUTTON") return;
+
+            const toolId = item.getAttribute("data-tool-id");
+            if (toolId) {
+                const tool = toolLibrary.find((t) => t.id === toolId);
+                if (tool) {
+                    const isInstalled = installedToolsMap.has(toolId);
+                    const toolForDetail: ToolDetail = {
+                        ...tool,
+                        mcpHeadlessEnabled: mcpPreviewUiEnabled && tool.mcpHeadlessEnabled === true,
+                    };
+                    openToolDetail(toolForDetail, isInstalled);
+                }
+            }
+        });
+    });
+
+    // Add event listeners for install buttons in header
+    marketplaceList.querySelectorAll(".install-button").forEach((button) => {
+        button.addEventListener("click", async (e) => {
+            e.stopPropagation(); // Prevent opening detail modal
+            const target = e.target as HTMLElement;
+
+            // Handle both button and img clicks
+            const buttonElement = target.tagName === "BUTTON" ? target : target.closest("button");
+            if (!buttonElement) return;
+
+            const toolId = buttonElement.getAttribute("data-tool-id");
+            if (!toolId) return;
+
+            // Disable button and show loading state
+            buttonElement.setAttribute("disabled", "true");
+            const originalHtml = buttonElement.innerHTML;
+            buttonElement.classList.add("is-loading");
+            buttonElement.innerHTML = '<span class="install-button-spinner" aria-hidden="true"></span>';
+
+            try {
+                // Use registry-based installation
+                await window.toolboxAPI.installToolFromRegistry(toolId);
+
+                window.toolboxAPI.utils.showNotification({
+                    title: "Tool Installed",
+                    body: `Tool has been installed successfully`,
+                    type: "success",
+                });
+
+                // Reload marketplace and tools sidebar
+                await loadMarketplace();
+                await loadSidebarTools();
+            } catch (error) {
+                buttonElement.removeAttribute("disabled");
+                buttonElement.classList.remove("is-loading");
+                buttonElement.innerHTML = originalHtml;
+                window.toolboxAPI.utils.showNotification({
+                    title: "Installation Failed",
+                    body: `Failed to install tool: ${error}`,
+                    type: "error",
+                });
+            }
+        });
+    });
+
+    // Setup search without replacing the input (to avoid cursor loss)
+    if (searchInput && !(searchInput as any)._pptbBound) {
+        (searchInput as any)._pptbBound = true;
+        searchInput.addEventListener("input", () => {
+            loadMarketplace();
+        });
+    }
+
+    // Setup filter event listeners
+    if (categoryFilter && !(categoryFilter as any)._pptbBound) {
+        (categoryFilter as any)._pptbBound = true;
+        categoryFilter.addEventListener("change", () => {
+            loadMarketplace();
+        });
+    }
+
+    if (authorFilter && !(authorFilter as any)._pptbBound) {
+        (authorFilter as any)._pptbBound = true;
+        authorFilter.addEventListener("change", () => {
+            loadMarketplace();
+        });
+    }
+
+    if (newFilter && !(newFilter as any)._pptbBound) {
+        (newFilter as any)._pptbBound = true;
+        newFilter.addEventListener("change", () => {
+            loadMarketplace();
+        });
+    }
+
+    if (mcpEnabledFilter && !(mcpEnabledFilter as any)._pptbBound) {
+        (mcpEnabledFilter as any)._pptbBound = true;
+        mcpEnabledFilter.addEventListener("change", () => {
+            loadMarketplace();
+        });
+    }
+
+    // Setup sort event listener
+    if (sortSelect && !(sortSelect as any)._pptbBound) {
+        (sortSelect as any)._pptbBound = true;
+        sortSelect.addEventListener("change", async () => {
+            // Save sort preference
+            await window.toolboxAPI.setSetting("marketplaceSort", sortSelect.value);
+            loadMarketplace();
+        });
+    }
+}
+
+/**
+ * Populate marketplace filter dropdowns with unique values
+ */
+function populateMarketplaceFilters(): void {
+    const categoryFilter = document.getElementById("marketplace-category-filter") as HTMLSelectElement | null;
+    const authorFilter = document.getElementById("marketplace-author-filter") as HTMLSelectElement | null;
+
+    if (!categoryFilter || !authorFilter) return;
+
+    // Get current selections
+    const selectedCategory = categoryFilter.value;
+    const selectedAuthor = authorFilter.value;
+
+    // Extract unique categories and authors
+    const categories = new Set<string>();
+    const authors = new Set<string>();
+
+    toolLibrary.forEach((tool) => {
+        if (tool.categories) {
+            tool.categories.forEach((cat) => categories.add(cat));
+        }
+        if (tool.authors) {
+            tool.authors.forEach((author) => authors.add(author));
+        }
+    });
+
+    // Populate category filter
+    const sortedCategories = Array.from(categories).sort();
+    categoryFilter.innerHTML = '<option value="">All Categories</option>' + sortedCategories.map((cat) => `<option value="${cat}">${cat}</option>`).join("");
+    if (selectedCategory && sortedCategories.includes(selectedCategory)) {
+        categoryFilter.value = selectedCategory;
+    }
+
+    // Populate author filter
+    const sortedAuthors = Array.from(authors).sort();
+    authorFilter.innerHTML = '<option value="">All Authors</option>' + sortedAuthors.map((author) => `<option value="${author}">${author}</option>`).join("");
+    if (selectedAuthor && sortedAuthors.includes(selectedAuthor)) {
+        authorFilter.value = selectedAuthor;
+    }
+}
+
+function isToolNew(tool: ToolDetail): boolean {
+    if (!tool.createdAt) return false;
+    const sevenDaysAgo = new Date();
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const createdDate = new Date(tool.createdAt);
+    return createdDate >= sevenDaysAgo;
+}
+
+/**
+ * Open tool detail as a tab (replaces the old BrowserWindow modal approach)
+ */
+export async function openToolDetail(tool: ToolDetail, isInstalled: boolean): Promise<void> {
+    const tabId = `tool-detail-${tool.id}`;
+    await openLocalPageAsTab(tabId, tool.name, (panel: HTMLElement) => {
+        renderToolDetailContent(panel, tool, isInstalled);
+    });
+}
+
+/**
+ * Render tool detail content into the given panel element
+ */
+function renderToolDetailContent(panel: HTMLElement, tool: ToolDetail, isInstalled: boolean): void {
+    const authorsDisplay = tool.authors?.length ? tool.authors.join(", ") : "Unknown author";
+    const metaBadges: string[] = [];
+    if (tool.version) metaBadges.push(`v${tool.version}`);
+    if (tool.downloads !== undefined) metaBadges.push(`${tool.downloads.toLocaleString()} downloads`);
+    const categories = tool.categories?.length ? tool.categories.map((c) => escapeHtml(c)) : [];
+    const isDarkTheme = document.body.classList.contains("dark-theme");
+    const mcpPreviewUiEnabled = isMcpPreviewUiEnabled();
+    const mcpIconPath = isDarkTheme ? "icons/dark/mcp.svg" : "icons/light/mcp.svg";
+    const mcpTagMarkup =
+        mcpPreviewUiEnabled && tool.mcpHeadlessEnabled === true
+            ? `<span class="tool-mcp-headless-badge" title="MCP headless enabled" aria-label="MCP headless enabled"><img src="${mcpIconPath}" alt="" aria-hidden="true" /><span>MCP</span></span>`
+            : "";
+
+    const categoryTagsMarkup = categories.length ? categories.map((tag) => `<span>${tag}</span>`).join("") : "";
+    const tagsMarkup = `${mcpTagMarkup}${categoryTagsMarkup}`;
+    const badgeMarkup = metaBadges.map((badge) => `<span>${escapeHtml(badge)}</span>`).join("");
+    const ratingsHtml = tool.rating !== undefined ? `<span>${tool.rating.toFixed(1)} ★</span>` : "";
+
+    const iconHtml = buildToolIconHtml(tool);
+
+    const linkItems: string[] = [];
+    const reviewUrl = `https://www.powerplatformtoolbox.com/rate-tool?toolId=${encodeURIComponent(tool.id)}`;
+    linkItems.push(`<a id="tool-detail-review-link" class="tool-detail-tab-link" href="${escapeHtml(reviewUrl)}" data-url="${escapeHtml(reviewUrl)}">Leave a review</a>`);
+    if (tool.repository) {
+        linkItems.push(`<a id="tool-detail-repo-link" class="tool-detail-tab-link" href="${escapeHtml(tool.repository)}" data-url="${escapeHtml(tool.repository)}">Repository</a>`);
+    }
+    if (tool.website) {
+        linkItems.push(`<a id="tool-detail-website-link" class="tool-detail-tab-link" href="${escapeHtml(tool.website)}" data-url="${escapeHtml(tool.website)}">Website</a>`);
+    }
+    const linksMarkup = linkItems.length ? `<div class="tool-detail-tab-links">${linkItems.join('<span aria-hidden="true"> • </span>')}</div>` : "";
+
+    const readmePlaceholder = tool.readmeUrl ? "Loading README..." : "README is not available for this tool.";
+    const unsupportedAttr = tool.isSupported === false ? `disabled title="This tool is not compatible with your version of Power Platform ToolBox"` : "";
+
+    panel.innerHTML = `
+        <div class="tool-detail-tab-header">
+            <div class="tool-detail-tab-header-left">
+                <div class="tool-detail-tab-icon-shell">
+                    <div class="tool-detail-tab-icon">${iconHtml}</div>
+                </div>
+                <div class="tool-detail-tab-meta">
+                    ${tagsMarkup ? `<div class="tool-detail-tab-tags">${tagsMarkup}</div>` : ""}
+                    <h2 class="tool-detail-tab-name">${escapeHtml(tool.name)}</h2>
+                    <p class="tool-detail-tab-description">${escapeHtml(tool.description || "")}</p>
+                    <p class="tool-detail-tab-authors">By ${escapeHtml(authorsDisplay)}</p>
+                    ${badgeMarkup || ratingsHtml ? `<div class="tool-detail-tab-meta-list">${badgeMarkup}${ratingsHtml}</div>` : ""}
+                    <div class="tool-detail-tab-actions">
+                        <button id="tool-detail-install-btn" class="fluent-button fluent-button-primary" ${isInstalled ? 'style="display:none"' : ""} ${unsupportedAttr}>Install</button>
+                        <button id="tool-detail-prerelease-btn" class="fluent-button fluent-button-secondary" style="display:none">Install Pre-Release Version</button>
+                        <span id="tool-detail-installed-badge" class="tool-detail-tab-installed-badge" ${isInstalled ? "" : 'style="display:none"'}>✓ Installed</span>
+                    </div>
+                    ${linksMarkup}
+                </div>
+            </div>
+        </div>
+        <div class="tool-detail-tab-body">
+            <div class="tool-detail-tab-readme-card">
+                <h3>README</h3>
+                <div id="tool-detail-readme-content" class="tool-detail-tab-markdown">${readmePlaceholder}</div>
+            </div>
+        </div>
+    `;
+
+    // Wire up links to open in browser
+    panel.querySelectorAll<HTMLAnchorElement>(".tool-detail-tab-link").forEach((link) => {
+        link.addEventListener("click", (e) => {
+            e.preventDefault();
+            const url = link.getAttribute("data-url") || link.getAttribute("href");
+            if (url && url.startsWith("https://")) {
+                window.toolboxAPI.openExternal(url).catch((error) => {
+                    logError("Failed to open external link", error);
+                });
+            }
+        });
+    });
+
+    // Wire up install button
+    const installBtn = panel.querySelector<HTMLButtonElement>("#tool-detail-install-btn");
+    const prereleaseBtn = panel.querySelector<HTMLButtonElement>("#tool-detail-prerelease-btn");
+    const installedBadge = panel.querySelector<HTMLElement>("#tool-detail-installed-badge");
+    installBtn?.addEventListener("click", async () => {
+        if (!installBtn || installBtn.disabled) return;
+        installBtn.disabled = true;
+        installBtn.textContent = "Installing...";
+        try {
+            await window.toolboxAPI.installToolFromRegistry(tool.id);
+            installBtn.style.display = "none";
+            if (prereleaseBtn) prereleaseBtn.style.display = "none";
+            if (installedBadge) installedBadge.style.display = "inline-flex";
+            window.toolboxAPI.utils.showNotification({
+                title: "Tool Installed",
+                body: `${tool.name} has been installed successfully`,
+                type: "success",
+            });
+            await loadMarketplace();
+            await loadSidebarTools();
+        } catch (error) {
+            installBtn.disabled = false;
+            installBtn.textContent = "Install";
+            window.toolboxAPI.utils.showNotification({
+                title: "Installation Failed",
+                body: `Failed to install tool: ${formatError(error)}`,
+                type: "error",
+            });
+        }
+    });
+
+    // Wire up pre-release install button
+    prereleaseBtn?.addEventListener("click", async () => {
+        if (!prereleaseBtn || prereleaseBtn.disabled) return;
+        if (!tool.npmPackageName) return;
+        prereleaseBtn.disabled = true;
+        prereleaseBtn.textContent = "Installing Pre-Release...";
+        try {
+            await window.toolboxAPI.installPrereleaseToolFromNpm(tool.npmPackageName);
+            if (installBtn) installBtn.style.display = "none";
+            prereleaseBtn.style.display = "none";
+            if (installedBadge) installedBadge.style.display = "inline-flex";
+            window.toolboxAPI.utils.showNotification({
+                title: "Pre-Release Tool Installed",
+                body: `Pre-release version of ${tool.name} has been installed successfully`,
+                type: "success",
+            });
+            await loadSidebarTools();
+        } catch (error) {
+            prereleaseBtn.disabled = false;
+            prereleaseBtn.textContent = "Install Pre-Release Version";
+            window.toolboxAPI.utils.showNotification({
+                title: "Installation Failed",
+                body: `Failed to install pre-release version: ${formatError(error)}`,
+                type: "error",
+            });
+        }
+    });
+
+    // Apply icon masks for SVG icons
+    applyToolIconMasks(panel);
+
+    // Async README loading — pass the tabId so stale fetches are discarded
+    const tabId = `tool-detail-${tool.id}`;
+    void loadToolReadme(panel, tool.readmeUrl, tabId);
+
+    // Async pre-release check — show the button only when a beta version is available
+    if (tool.npmPackageName && !isInstalled) {
+        void checkAndShowPrereleaseButton(panel, tool.npmPackageName, tabId);
+    }
+}
+
+/**
+ * Async helper: query the npm registry for a beta dist-tag and, if found, show
+ * the "Install Pre-Release Version" button in the tool detail panel.
+ * Silently does nothing when no beta exists or the tab has already been navigated away from.
+ */
+async function checkAndShowPrereleaseButton(panel: HTMLElement, npmPackageName: string, tabId: string): Promise<void> {
+    try {
+        const result = await window.toolboxAPI.checkBetaPackage(npmPackageName);
+        if (!result?.hasBeta) return;
+
+        // Discard if the user switched away from this detail tab while the request was in flight
+        const detailPanel = document.getElementById("tool-detail-content-panel");
+        if (!detailPanel || detailPanel.getAttribute("data-tab-id") !== tabId) return;
+
+        const btn = panel.querySelector<HTMLButtonElement>("#tool-detail-prerelease-btn");
+        if (!btn) return;
+
+        if (result.betaVersion) {
+            btn.textContent = `Install Pre-Release Version (v${result.betaVersion})`;
+        }
+        btn.style.display = "inline-flex";
+    } catch (error) {
+        logWarn("Failed to check for pre-release version", error);
+    }
+}
+
+async function loadToolReadme(panel: HTMLElement, readmeUrl: string | undefined, tabId: string): Promise<void> {
+    const readmeContainer = panel.querySelector<HTMLElement>("#tool-detail-readme-content");
+    if (!readmeContainer) return;
+    if (!readmeUrl) {
+        readmeContainer.textContent = "README is not available for this tool.";
+        return;
+    }
+    try {
+        const response = await fetch(readmeUrl, { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const markdown = await response.text();
+
+        // Discard if the user switched away from this detail tab while the fetch was in flight
+        const detailPanel = document.getElementById("tool-detail-content-panel");
+        if (!detailPanel || detailPanel.getAttribute("data-tab-id") !== tabId) return;
+
+        // Render remote markdown safely (raw HTML blocks are escaped in the shared renderer).
+        readmeContainer.innerHTML = renderMarkdownToSafeHtml(markdown);
+        wireExternalLinks(readmeContainer, (href) => window.toolboxAPI.openExternal(href));
+    } catch (error) {
+        logError(error instanceof Error ? error : new Error(String(error)));
+        // Only write the error message if this tab is still active
+        const detailPanel = document.getElementById("tool-detail-content-panel");
+        if (detailPanel && detailPanel.getAttribute("data-tab-id") === tabId) {
+            readmeContainer.textContent = "Unable to load README.";
+        }
+    }
+}
+
+function buildToolIconHtml(tool: ToolDetail): string {
+    const isDarkTheme = document.body.classList.contains("dark-theme");
+    const defaultToolIcon = isDarkTheme ? "icons/dark/tool-default.svg" : "icons/light/tool-default.svg";
+    return generateToolIconHtml(tool.id, tool.icon, tool.name, defaultToolIcon);
+}
+
+function formatError(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    if (typeof error === "string") return error;
+    try {
+        return JSON.stringify(error);
+    } catch {
+        return String(error);
+    }
+}
+
+/**
+ * Clear all filters in the marketplace section
+ */
+function clearMarketplaceFilters(): void {
+    // Clear search input
+    const searchInput = document.getElementById("marketplace-search-input") as HTMLInputElement | null;
+    if (searchInput) {
+        searchInput.value = "";
+    }
+
+    // Reset category filter
+    const categoryFilter = document.getElementById("marketplace-category-filter") as HTMLSelectElement | null;
+    if (categoryFilter) {
+        categoryFilter.value = "";
+    }
+
+    // Reset author filter
+    const authorFilter = document.getElementById("marketplace-author-filter") as HTMLSelectElement | null;
+    if (authorFilter) {
+        authorFilter.value = "";
+    }
+
+    // Reset new tools filter
+    const newFilter = document.getElementById("marketplace-new-filter") as HTMLInputElement | null;
+    if (newFilter) {
+        newFilter.checked = false;
+    }
+
+    // Reset MCP enabled filter
+    const mcpEnabledFilter = document.getElementById("marketplace-mcp-enabled-filter") as HTMLInputElement | null;
+    if (mcpEnabledFilter) {
+        mcpEnabledFilter.checked = false;
+    }
+
+    // Reload the marketplace to reflect the cleared filters
+    loadMarketplace();
+}
+
+/**
+ * Clear only the dropdown filter selections (category, author, new) for the marketplace.
+ * Leaves the search input unchanged.
+ */
+export function clearMarketplaceDropdownFilters(): void {
+    // Reset category filter
+    const categoryFilter = document.getElementById("marketplace-category-filter") as HTMLSelectElement | null;
+    if (categoryFilter) {
+        categoryFilter.value = "";
+    }
+
+    // Reset author filter
+    const authorFilter = document.getElementById("marketplace-author-filter") as HTMLSelectElement | null;
+    if (authorFilter) {
+        authorFilter.value = "";
+    }
+
+    // Reset "new only" checkbox
+    const newFilter = document.getElementById("marketplace-new-filter") as HTMLInputElement | null;
+    if (newFilter) {
+        newFilter.checked = false;
+    }
+
+    // Reset MCP enabled filter
+    const mcpEnabledFilter = document.getElementById("marketplace-mcp-enabled-filter") as HTMLInputElement | null;
+    if (mcpEnabledFilter) {
+        mcpEnabledFilter.checked = false;
+    }
+
+    // Reload the marketplace to reflect the cleared filters
+    loadMarketplace();
+}
+
+/**
+ * Apply the "new tools only" filter to the marketplace and reload it.
+ * Used when navigating to the marketplace from the new-tools notification banner.
+ */
+export function filterMarketplaceByNew(): void {
+    const newFilter = document.getElementById("marketplace-new-filter") as HTMLInputElement | null;
+    if (newFilter) {
+        newFilter.checked = true;
+    }
+    loadMarketplace();
+}
+
+/**
+ * Handle protocol deep link install request
+ * Called when user clicks pptb://install?toolId={toolId}&toolName={toolName}
+ *
+ * @param params - Protocol parameters containing toolId and toolName
+ */
+export async function handleProtocolInstallToolRequest(params: { toolId: string; toolName: string }): Promise<void> {
+    logInfo(`[Protocol] Handling install request for tool: ${params.toolId}`);
+
+    try {
+        // First, fetch tool library to get full tool details
+        await loadToolsLibrary();
+
+        // Find the tool in the library
+        const tool = toolLibrary.find((t) => t.id === params.toolId);
+
+        if (!tool) {
+            logWarn(`[Protocol] Tool not found in registry: ${params.toolId}`);
+
+            window.toolboxAPI.utils.showNotification({
+                title: "Tool Not Found",
+                body: `The tool "${params.toolName}" (${params.toolId}) could not be found in the registry.`,
+                type: "error",
+            });
+
+            return;
+        }
+
+        // Check if already installed
+        const installedTools = await window.toolboxAPI.getAllTools();
+        const isInstalled = installedTools.some((t) => t.id === params.toolId);
+
+        if (isInstalled) {
+            logInfo(`[Protocol] Tool ${params.toolId} is already installed`);
+
+            window.toolboxAPI.utils.showNotification({
+                title: "Already Installed",
+                body: `${tool.name} is already installed.`,
+                type: "info",
+            });
+
+            // Switch to marketplace view to show the tool
+            const marketplaceBtn = document.getElementById("marketplace-btn");
+            if (marketplaceBtn) {
+                marketplaceBtn.click();
+            }
+
+            return;
+        }
+
+        // Show tool detail modal with install option
+        logInfo(`[Protocol] Opening tool detail modal for ${params.toolId}`);
+        await openToolDetail(tool, isInstalled);
+
+        // Show notification to guide user
+        window.toolboxAPI.utils.showNotification({
+            title: "Tool Installation",
+            body: `Click "Install" to add ${tool.name} to your toolbox.`,
+            type: "info",
+        });
+    } catch (error) {
+        const errorMessage = formatError(error);
+        logError(error instanceof Error ? error : new Error(String(error)));
+
+        window.toolboxAPI.utils.showNotification({
+            title: "Installation Failed",
+            body: `Failed to process installation request: ${errorMessage}`,
+            type: "error",
+        });
+    }
+}

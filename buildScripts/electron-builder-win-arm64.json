@@ -1,0 +1,41 @@
+{
+    "extends": "buildScripts/electron-builder-base.json",
+    "win": {
+        "target": [
+            {
+                "target": "nsis",
+                "arch": [
+                    "arm64"
+                ]
+            },
+            {
+                "target": "msi",
+                "arch": [
+                    "arm64"
+                ]
+            },
+            {
+                "target": "zip",
+                "arch": [
+                    "arm64"
+                ]
+            }
+        ],
+        "icon": "icons/icon.ico"
+    },
+    "nsis": {
+        "oneClick": false,
+        "perMachine": false,
+        "allowToChangeInstallationDirectory": true,
+        "createDesktopShortcut": true,
+        "createStartMenuShortcut": true
+    },
+    "protocols": [
+        {
+            "name": "Power Platform ToolBox Protocol",
+            "schemes": [
+                "pptb"
+            ]
+        }
+    ]
+}

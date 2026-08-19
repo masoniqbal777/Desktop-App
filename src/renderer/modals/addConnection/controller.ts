@@ -1,0 +1,665 @@
+import { getModalFeedbackScriptHelpers } from "../feedbackScript";
+
+export interface AddConnectionModalChannelIds {
+    submit: string;
+    submitReady: string;
+    test: string;
+    testReady: string;
+    testFeedback: string;
+}
+
+/**
+ * Returns the controller script that wires up DOM events for the add connection modal.
+ */
+export function getAddConnectionModalControllerScript(channels: AddConnectionModalChannelIds): string {
+    const serializedChannels = JSON.stringify(channels);
+    return `
+<script>
+(async () => {
+    const CHANNELS = ${serializedChannels};
+    const modalBridge = window.modalBridge;
+    if (!modalBridge) {
+        console.warn("modalBridge API is unavailable");
+        return;
+    }
+
+    const authTypeSelect = document.getElementById("connection-authentication-type");
+    const interactiveFields = document.getElementById("interactive-fields");
+    const clientSecretFields = document.getElementById("client-secret-fields");
+    const usernamePasswordFields = document.getElementById("username-password-fields");
+    const connectionStringFields = document.getElementById("connection-string-fields");
+    const testButton = document.getElementById("test-connection-btn");
+    const addButton = document.getElementById("confirm-connection-btn");
+    const copyScriptSaveButton = document.getElementById("copy-script-save-btn");
+    const configureNote = document.getElementById("connection-configure-note");
+    const testFeedback = document.getElementById("connection-test-feedback");
+    const ppApiCheckbox = document.getElementById("connection-enabled-for-powerplatform-api");
+    const ppApiWrapper = document.getElementById("power-platform-api-wrapper");
+    const ppApiHelp = document.getElementById("power-platform-api-help");
+    const browserTypeSelect = document.getElementById("connection-browser-type");
+    const browserProfileSelect = document.getElementById("connection-browser-profile");
+    const browserWarning = document.getElementById("browser-not-installed-warning");
+    const interactiveClientIdInput = document.getElementById("connection-optional-client-id");
+    const usernamePasswordClientIdInput = document.getElementById("connection-optional-client-id-up");
+    const interactiveClientIdLabel = document.getElementById("connection-optional-client-id-label");
+    const usernamePasswordClientIdLabel = document.getElementById("connection-optional-client-id-up-label");
+    const POWER_PLATFORM_ADMIN_PERMISSIONS = [
+        "Connectivity.Connections.Read",
+        "EnvironmentManagement.Environments.Read",
+        "PowerApps.Apps.Read",
+        "PowerAutomate.Flows.Read",
+        "ResourceQuery.Resources.Read",
+    ];
+    const supportsPowerPlatformApi = (authType) => authType === "interactive" || authType === "usernamePassword";
+    let pendingConfigureSaveScript = "";
+    let configureSaveInFlight = false;
+    const getBrowserProfileSelection = () => {
+        const select = browserProfileSelect instanceof HTMLSelectElement ? browserProfileSelect : null;
+        if (!select) {
+            return { value: "", name: "" };
+        }
+        const value = (select.value || "").trim();
+        if (!value) {
+            return { value: "", name: "" };
+        }
+        const selectedOption = select.options[select.selectedIndex];
+        const datasetName = selectedOption?.dataset?.profileName?.trim() || "";
+        const fallbackName = selectedOption?.textContent?.trim() || "";
+        return { value, name: datasetName || fallbackName };
+    };
+
+    const getCurrentClientId = () => {
+        const authType = authTypeSelect?.value || "interactive";
+        if (authType === "clientSecret") {
+            return getInputValue("connection-client-id");
+        }
+        if (authType === "usernamePassword") {
+            return getInputValue("connection-optional-client-id-up");
+        }
+        if (authType === "interactive") {
+            return getInputValue("connection-optional-client-id");
+        }
+        return "";
+    };
+
+    const shouldShowConfigureFooter = () => {
+        return Boolean(getCurrentClientId()) || (ppApiCheckbox instanceof HTMLInputElement && ppApiCheckbox.checked);
+    };
+
+    const isPowerPlatformApiEnabled = () => {
+        return ppApiCheckbox instanceof HTMLInputElement && ppApiCheckbox.checked;
+    };
+
+    const getPrimaryActionLabel = () => {
+        const isConfigureMode = shouldShowConfigureFooter();
+        const authType = authTypeSelect?.value || "interactive";
+        if (!isConfigureMode) {
+            return "Add";
+        }
+        if (authType === "clientSecret") {
+            return "Configure & Add";
+        }
+        return "Configure & Add";
+    };
+
+    const getManualActionLabel = () => {
+        return shouldShowConfigureFooter() ? "Copy Script & Add" : "Add";
+    };
+
+    const getConfigureNoteText = () => {
+        // const redirectNote = "Reply URLs to set: msal<client-id>://auth and http://localhost.";
+        if (isPowerPlatformApiEnabled()) {
+            return "Configure & Add will update reply URLs and add basic Power Platform API permissions. Use Copy Script & Add to skip automatic configuration and save with a handoff script.";
+        }
+
+        return "Configure & Add will update reply URLs only. Use Copy Script & Add to skip automatic configuration and save with a handoff script.";
+    };
+
+    const buildAdminHandOffScript = (validationMessage) => {
+        const clientId = getCurrentClientId() || "[your-client-id]";
+        const includePowerPlatformPermissions = isPowerPlatformApiEnabled();
+        const scriptPermissions = POWER_PLATFORM_ADMIN_PERMISSIONS.map((permission) => '    "' + permission + '"').join("\\n");
+        const scriptLines = [
+            "# Power Platform ToolBox client setup handoff",
+            "# Validation issue: " + validationMessage,
+            "# PPTB requires Mobile and desktop application redirect URIs. Register both entries below in Entra.",
+            '$clientId = "' + clientId + '"',
+            '$redirectUris = @("msal" + $clientId + "://auth", "http://localhost")',
+            "",
+            'Write-Host "Client ID to register:" $clientId',
+            'Write-Host "Redirect URIs to add under Mobile and desktop applications:"',
+            'foreach ($redirectUri in $redirectUris) {',
+            '    Write-Host (" - " + $redirectUri)',
+            '}',
+        ];
+
+        if (includePowerPlatformPermissions) {
+            scriptLines.push(
+                '$requiredPermissions = @(',
+                scriptPermissions,
+                ")",
+                'Write-Host "Power Platform API permissions to add:"',
+                'foreach ($permission in $requiredPermissions) {',
+                '    Write-Host (" - " + $permission)',
+                '}',
+            );
+        }
+
+        scriptLines.push('Write-Host "If the app registration is already configured, re-open PPTB and try Configure & Add again."');
+        return scriptLines.join("\\n");
+    };
+
+    const updateConfigureFooterState = () => {
+        const isConfigureMode = shouldShowConfigureFooter();
+        if (configureNote) {
+            configureNote.style.display = isConfigureMode ? "block" : "none";
+            configureNote.textContent = isConfigureMode ? getConfigureNoteText() : "";
+        }
+        if (copyScriptSaveButton instanceof HTMLButtonElement) {
+            copyScriptSaveButton.style.display = isConfigureMode ? "inline-flex" : "none";
+            if (!copyScriptSaveButton.disabled) {
+                copyScriptSaveButton.textContent = getManualActionLabel();
+            }
+        }
+        if (addButton instanceof HTMLButtonElement && !addButton.disabled) {
+            addButton.textContent = getPrimaryActionLabel();
+        }
+    };
+
+    const copyAdminHandOffScript = async (validationMessage) => {
+        const script = pendingConfigureSaveScript || buildAdminHandOffScript(validationMessage);
+        try {
+            await window.toolboxAPI.utils.copyToClipboard(script);
+        } catch {
+            // Copy is best-effort; still continue with the failure message.
+        }
+
+        await window.toolboxAPI.utils.showNotification({
+            title: "Setup script copied",
+            body: "The PowerShell handoff script has been copied for your admin.",
+            type: "warning",
+        });
+    };
+
+    const getGeneratedAppRegistrationScript = async () => {
+        const clientId = getCurrentClientId();
+        if (!clientId || !window.toolboxAPI?.connections?.configureAppRegistration) {
+            return "";
+        }
+
+        try {
+            const generatedResult = await window.toolboxAPI.connections.configureAppRegistration(clientId, isPowerPlatformApiEnabled(), true);
+            if (generatedResult && typeof generatedResult.script === "string" && generatedResult.script.trim().length > 0) {
+                return generatedResult.script;
+            }
+        } catch {
+            // Fall back to the local handoff script.
+        }
+
+        return "";
+    };
+
+    const runConfigureAndSavePreflight = async () => {
+        if (!shouldShowConfigureFooter()) {
+            return { success: true };
+        }
+
+        const clientId = getCurrentClientId();
+        if (!clientId) {
+            return {
+                success: false,
+                message: "Client ID is required before Configure & Add can update app registration.",
+                script: buildAdminHandOffScript("Client ID is missing."),
+            };
+        }
+
+        if (!window.toolboxAPI?.connections?.configureAppRegistration) {
+            return {
+                success: false,
+                message: "App registration automation API is unavailable in this modal.",
+                script: buildAdminHandOffScript("App registration automation API is unavailable in this modal."),
+            };
+        }
+
+        return await window.toolboxAPI.connections.configureAppRegistration(clientId, isPowerPlatformApiEnabled());
+    };
+
+    const updateAuthVisibility = () => {
+        const authType = authTypeSelect?.value || "interactive";
+        const showPowerPlatformApiOption = supportsPowerPlatformApi(authType);
+        if (interactiveFields) interactiveFields.style.display = authType === "interactive" ? "flex" : "none";
+        if (clientSecretFields) clientSecretFields.style.display = authType === "clientSecret" ? "flex" : "none";
+        if (usernamePasswordFields) usernamePasswordFields.style.display = authType === "usernamePassword" ? "flex" : "none";
+        if (connectionStringFields) connectionStringFields.style.display = authType === "connectionString" ? "flex" : "none";
+        if (testButton) testButton.style.display = (authType === "interactive" || authType === "connectionString") ? "none" : "inline-flex";
+        if (ppApiWrapper) ppApiWrapper.style.display = showPowerPlatformApiOption ? "" : "none";
+        if (ppApiHelp) ppApiHelp.style.display = showPowerPlatformApiOption ? "" : "none";
+        if (!showPowerPlatformApiOption && ppApiCheckbox instanceof HTMLInputElement) {
+            ppApiCheckbox.checked = false;
+        }
+        updatePowerPlatformClientIdRequirement();
+        updateConfigureFooterState();
+    };
+
+    const updatePowerPlatformClientIdRequirement = () => {
+        const requiresClientId = ppApiCheckbox instanceof HTMLInputElement ? ppApiCheckbox.checked : false;
+
+        if (interactiveClientIdInput instanceof HTMLInputElement) {
+            interactiveClientIdInput.required = requiresClientId;
+        }
+        if (usernamePasswordClientIdInput instanceof HTMLInputElement) {
+            usernamePasswordClientIdInput.required = requiresClientId;
+        }
+
+        if (interactiveClientIdLabel) {
+            interactiveClientIdLabel.textContent = requiresClientId ? "Client ID (Required for Power Platform API)" : "Client ID (Optional)";
+        }
+        if (usernamePasswordClientIdLabel) {
+            usernamePasswordClientIdLabel.textContent = requiresClientId ? "Client ID (Required for Power Platform API)" : "Client ID (Optional)";
+        }
+        updateConfigureFooterState();
+    };
+
+    const confirmPowerPlatformApiConsent = () => {
+        return window.confirm(
+            "Power Platform API access requires admin-approved privileges and a properly configured Client ID.\\n\\nIf required privileges are missing, tools may not work as expected.\\n\\nSelect OK to Agree and continue.\\nSelect Cancel to keep this option disabled.",
+        );
+    };
+
+    const loadBrowserProfiles = async () => {
+        const browserType = browserTypeSelect?.value || "default";
+        
+        // Reset warning
+        if (browserWarning) browserWarning.style.display = "none";
+        
+        if (browserType === "default") {
+            // Reset profile dropdown for default browser
+            if (browserProfileSelect) {
+                browserProfileSelect.disabled = true;
+                browserProfileSelect.innerHTML = '<option value="">No profile needed</option>';
+            }
+            return;
+        }
+
+        // Check if browser is installed
+        const isInstalled = await window.toolboxAPI.connections.checkBrowserInstalled(browserType);
+        
+        if (!isInstalled) {
+            // Show warning
+            if (browserWarning) browserWarning.style.display = "block";
+            if (browserProfileSelect) {
+                browserProfileSelect.disabled = true;
+                browserProfileSelect.innerHTML = '<option value="">Browser not installed</option>';
+            }
+            return;
+        }
+
+        // Load profiles
+        if (browserProfileSelect) {
+            browserProfileSelect.disabled = true;
+            browserProfileSelect.innerHTML = '<option value="">Loading profiles...</option>';
+        }
+
+        try {
+            const profiles = await window.toolboxAPI.connections.getBrowserProfiles(browserType);
+            
+            if (browserProfileSelect) {
+                if (profiles.length === 0) {
+                    browserProfileSelect.innerHTML = '<option value="">No profiles found</option>';
+                    browserProfileSelect.disabled = true;
+                } else {
+                    browserProfileSelect.innerHTML = '<option value="">Use default profile</option>';
+                    profiles.forEach(profile => {
+                        const option = document.createElement("option");
+                        option.value = profile.path;  // Use path as value for --profile-directory
+                        option.textContent = profile.name;  // Display the friendly name
+                        option.dataset.profileName = profile.name;
+                        browserProfileSelect.appendChild(option);
+                    });
+                    browserProfileSelect.disabled = false;
+                }
+            }
+        } catch (error) {
+            if (browserProfileSelect) {
+                browserProfileSelect.innerHTML = '<option value="">Error loading profiles</option>';
+                browserProfileSelect.disabled = true;
+            }
+        }
+    };
+
+    ${getModalFeedbackScriptHelpers()}
+
+    const updateTestFeedback = (data) => {
+        if (!testFeedback) return;
+        const message = getFeedbackMessage(data);
+        if (typeof message === "string" && message.trim().length > 0) {
+            const feedbackType = getFeedbackType(data);
+            testFeedback.textContent = message;
+            testFeedback.className = "modal-feedback " + feedbackType;
+            testFeedback.style.display = "block";
+        } else {
+            testFeedback.textContent = "";
+            testFeedback.className = "modal-feedback";
+            testFeedback.style.display = "none";
+        }
+    };
+
+    const getInputValue = (id) => {
+        const el = document.getElementById(id);
+        return el && "value" in el ? el.value.trim() : "";
+    };
+
+    const collectFormData = () => ({
+        name: getInputValue("connection-name"),
+        url: getInputValue("connection-url"),
+        environment: (document.getElementById("connection-environment")?.value) || "Dev",
+        authenticationType: authTypeSelect?.value || "interactive",
+        clientId: getInputValue("connection-client-id"),
+        clientSecret: getInputValue("connection-client-secret"),
+        tenantId: getInputValue("connection-tenant-id-cs"),
+        username: getInputValue("connection-username-up"),
+        password: getInputValue("connection-password"),
+        optionalClientId: getInputValue("connection-optional-client-id"),
+        interactiveUsername: getInputValue("connection-username"),
+        interactiveTenantId: getInputValue("connection-tenant-id"),
+        usernamePasswordClientId: getInputValue("connection-optional-client-id-up"),
+        usernamePasswordTenantId: getInputValue("connection-tenant-id-up"),
+        connectionString: getInputValue("connection-string-input"),
+        browserType: getInputValue("connection-browser-type") || "default",
+        enabledForPowerPlatformAPI: (document.getElementById("connection-enabled-for-powerplatform-api")?.checked) ?? false,
+        category: (() => {
+            const sel = document.getElementById("connection-category-select");
+            if (!(sel instanceof HTMLSelectElement)) return "";
+            if (sel.value === "__new__") {
+                const newInput = document.getElementById("connection-category-new");
+                return newInput instanceof HTMLInputElement ? newInput.value.trim() : "";
+            }
+            return sel.value;
+        })(),
+        environmentColor: (() => {
+            const colorInput = document.getElementById("connection-environment-color");
+            return colorInput instanceof HTMLInputElement ? colorInput.value : "";
+        })(),
+        categoryColor: (() => {
+            const sel = document.getElementById("connection-category-select");
+            if (!(sel instanceof HTMLSelectElement) || !sel.value) return "";
+            const colorInput = document.getElementById("connection-category-color");
+            return colorInput instanceof HTMLInputElement ? colorInput.value : "";
+        })(),
+        ...(() => {
+            const selection = getBrowserProfileSelection();
+            return {
+                browserProfile: selection.value,
+                browserProfileName: selection.name,
+            };
+        })(),
+    });
+
+    const setButtonState = (button, isLoading, loadingLabel, defaultLabel) => {
+        if (!(button instanceof HTMLButtonElement)) return;
+        if (isLoading) {
+            button.dataset.defaultLabel = defaultLabel;
+            button.disabled = true;
+            button.textContent = loadingLabel;
+        } else {
+            button.disabled = false;
+            button.textContent = button.dataset.defaultLabel || defaultLabel;
+        }
+    };
+
+    const togglePasswordVisibility = (buttonId, inputId) => {
+        const button = document.getElementById(buttonId);
+        const input = document.getElementById(inputId);
+        button?.addEventListener("click", () => {
+            if (!input || !(input instanceof HTMLInputElement)) return;
+            input.type = input.type === "password" ? "text" : "password";
+        });
+    };
+
+    togglePasswordVisibility("toggle-client-secret", "connection-client-secret");
+    togglePasswordVisibility("toggle-password", "connection-password");
+
+    authTypeSelect?.addEventListener("change", updateAuthVisibility);
+    updateAuthVisibility();
+
+    ppApiCheckbox?.addEventListener("change", () => {
+        if (ppApiCheckbox instanceof HTMLInputElement && ppApiCheckbox.checked) {
+            const agreed = confirmPowerPlatformApiConsent();
+            if (!agreed) {
+                ppApiCheckbox.checked = false;
+            }
+        }
+        updatePowerPlatformClientIdRequirement();
+    });
+    updatePowerPlatformClientIdRequirement();
+
+    // Environment default colors per env type
+    const ENV_COLORS = { Dev: "#2e7d32", Test: "#0288d1", UAT: "#f57c00", Production: "#c62828" };
+    const getDefaultEnvColor = (env) => ENV_COLORS[env] || "#2e7d32";
+
+    // Environment color picker setup
+    const envSelectEl = document.getElementById("connection-environment");
+    const colorInput = document.getElementById("connection-environment-color");
+    const colorLabel = document.getElementById("connection-environment-color-label");
+    const clearColorBtn = document.getElementById("clear-environment-color");
+
+    const updateEnvColorResetState = () => {
+        if (!(clearColorBtn instanceof HTMLButtonElement) || !(colorInput instanceof HTMLInputElement) || !(envSelectEl instanceof HTMLSelectElement)) return;
+        clearColorBtn.disabled = colorInput.value === getDefaultEnvColor(envSelectEl.value || "Dev");
+    };
+
+    const applyEnvDefaultColor = (env, force) => {
+        if (!(colorInput instanceof HTMLInputElement)) return;
+        if (force || colorInput.dataset.customSet !== "true") {
+            const defaultColor = getDefaultEnvColor(env);
+            colorInput.value = defaultColor;
+            colorInput.dataset.customSet = "false";
+            if (colorLabel) colorLabel.textContent = defaultColor;
+        }
+        updateEnvColorResetState();
+    };
+
+    // Initialize env color from current selection
+    applyEnvDefaultColor(envSelectEl instanceof HTMLSelectElement ? envSelectEl.value : "Dev", true);
+
+    envSelectEl?.addEventListener("change", () => {
+        applyEnvDefaultColor((envSelectEl instanceof HTMLSelectElement ? envSelectEl.value : "Dev"), false);
+    });
+
+    if (colorInput instanceof HTMLInputElement) {
+        colorInput.dataset.customSet = "false";
+        colorInput.addEventListener("input", () => {
+            colorInput.dataset.customSet = "true";
+            if (colorLabel) colorLabel.textContent = colorInput.value;
+            updateEnvColorResetState();
+        });
+    }
+    clearColorBtn?.addEventListener("click", () => {
+        applyEnvDefaultColor(envSelectEl instanceof HTMLSelectElement ? envSelectEl.value : "Dev", true);
+    });
+
+    // Category select + new-category input setup
+    const categorySelect = document.getElementById("connection-category-select");
+    const categoryNewInput = document.getElementById("connection-category-new");
+    const categoryColorInput = document.getElementById("connection-category-color");
+    const categoryColorLabel = document.getElementById("connection-category-color-label");
+    const clearCategoryColorBtn = document.getElementById("clear-category-color");
+
+    const resetCategoryColor = () => {
+        if (categoryColorInput instanceof HTMLInputElement) {
+            categoryColorInput.dataset.customSet = "false";
+            categoryColorInput.value = "#2e7d32";
+            if (categoryColorLabel) categoryColorLabel.textContent = "Pick a color for the category";
+        }
+    };
+
+    const applyCategoryColor = (color) => {
+        if (categoryColorInput instanceof HTMLInputElement && /^#[0-9A-Fa-f]{6}$/.test(color)) {
+            categoryColorInput.value = color;
+            if (categoryColorLabel) categoryColorLabel.textContent = color;
+        }
+    };
+
+    // Load existing categories and populate the select
+    let existingCategories = [];
+    try {
+        existingCategories = await window.toolboxAPI.connections.getCategories() || [];
+        if (Array.isArray(existingCategories) && existingCategories.length > 0 && categorySelect instanceof HTMLSelectElement) {
+            // Insert existing category options before the "+ New category..." option
+            const newCatOption = categorySelect.querySelector('option[value="__new__"]');
+            for (const cat of existingCategories) {
+                const opt = document.createElement("option");
+                opt.value = cat.name;
+                opt.textContent = cat.name;
+                categorySelect.insertBefore(opt, newCatOption);
+            }
+        }
+    } catch (_) {
+        // categories not critical — proceed without them
+    }
+
+    const onCategorySelectChange = () => {
+        if (!(categorySelect instanceof HTMLSelectElement)) return;
+        const val = categorySelect.value;
+        if (categoryNewInput instanceof HTMLInputElement) {
+            categoryNewInput.style.display = val === "__new__" ? "block" : "none";
+            if (val !== "__new__") categoryNewInput.value = "";
+        }
+        // Show category color section only when a category is selected (not default/none)
+        const catColorGroup = document.getElementById("category-color-group");
+        if (catColorGroup) catColorGroup.style.display = val ? "" : "none";
+        // Show Reset only when creating a new category
+        if (clearCategoryColorBtn instanceof HTMLButtonElement) {
+            clearCategoryColorBtn.style.display = val === "__new__" ? "" : "none";
+        }
+        // Auto-fill color for existing categories (don't override a manually set color)
+        if (categoryColorInput instanceof HTMLInputElement && categoryColorInput.dataset.customSet !== "true") {
+            if (!val || val === "__new__") {
+                resetCategoryColor();
+            } else {
+                const match = existingCategories.find(c => c.name === val);
+                if (match && match.color) {
+                    applyCategoryColor(match.color);
+                } else {
+                    resetCategoryColor();
+                }
+            }
+        }
+    };
+
+    categorySelect?.addEventListener("change", onCategorySelectChange);
+
+    if (categoryColorInput instanceof HTMLInputElement) {
+        categoryColorInput.dataset.customSet = "false";
+        categoryColorInput.addEventListener("input", () => {
+            categoryColorInput.dataset.customSet = "true";
+            if (categoryColorLabel) categoryColorLabel.textContent = categoryColorInput.value;
+        });
+    }
+    clearCategoryColorBtn?.addEventListener("click", resetCategoryColor);
+
+    [interactiveClientIdInput, usernamePasswordClientIdInput, authTypeSelect, ppApiCheckbox].forEach((element) => {
+        element?.addEventListener?.("input", updateConfigureFooterState);
+        element?.addEventListener?.("change", updateConfigureFooterState);
+    });
+
+    // Browser type change listener
+    browserTypeSelect?.addEventListener("change", () => {
+        loadBrowserProfiles();
+    });
+    
+    // Initial load - only load if default browser is selected (to set initial state)
+    // This ensures the dropdown shows proper initial state
+    if (browserTypeSelect?.value === "default") {
+        if (browserProfileSelect) {
+            browserProfileSelect.disabled = true;
+            browserProfileSelect.innerHTML = '<option value="">No profile needed</option>';
+        }
+    }
+
+    addButton?.addEventListener("click", async () => {
+        const formData = collectFormData();
+        configureSaveInFlight = true;
+        pendingConfigureSaveScript = "";
+        setButtonState(addButton, true, "Configuring...", getPrimaryActionLabel());
+        setButtonState(copyScriptSaveButton, true, "Working...", getManualActionLabel());
+
+        try {
+            const configureResult = await runConfigureAndSavePreflight();
+            if (!configureResult?.success) {
+                const failureMessage = typeof configureResult?.message === "string" && configureResult.message.trim().length > 0 ? configureResult.message : "Failed to configure app registration.";
+                pendingConfigureSaveScript = typeof configureResult?.script === "string" && configureResult.script.trim().length > 0 ? configureResult.script : buildAdminHandOffScript(failureMessage);
+                await copyAdminHandOffScript(failureMessage);
+                updateTestFeedback({ message: failureMessage, type: "error" });
+                configureSaveInFlight = false;
+                setButtonState(addButton, false, "", getPrimaryActionLabel());
+                setButtonState(copyScriptSaveButton, false, "", getManualActionLabel());
+                return;
+            }
+        } catch (error) {
+            const failureMessage = (error instanceof Error && error.message) || "Failed to configure app registration.";
+            pendingConfigureSaveScript = buildAdminHandOffScript(failureMessage);
+            await copyAdminHandOffScript(failureMessage);
+            updateTestFeedback({ message: failureMessage, type: "error" });
+            configureSaveInFlight = false;
+            setButtonState(addButton, false, "", getPrimaryActionLabel());
+            setButtonState(copyScriptSaveButton, false, "", getManualActionLabel());
+            return;
+        }
+
+        modalBridge.send(CHANNELS.submit, formData);
+    });
+
+    copyScriptSaveButton?.addEventListener("click", async () => {
+        const formData = collectFormData();
+        setButtonState(copyScriptSaveButton, true, "Copying...", getManualActionLabel());
+        setButtonState(addButton, true, "Working...", getPrimaryActionLabel());
+
+        try {
+            const generatedScript = await getGeneratedAppRegistrationScript();
+            pendingConfigureSaveScript = generatedScript || buildAdminHandOffScript("Manual setup requested by user.");
+            await copyAdminHandOffScript("Manual setup requested by user.");
+            modalBridge.send(CHANNELS.submit, formData);
+        } catch (error) {
+            const failureMessage = (error instanceof Error && error.message) || "Failed to copy setup script.";
+            updateTestFeedback({ message: failureMessage, type: "error" });
+            setButtonState(copyScriptSaveButton, false, "", getManualActionLabel());
+            setButtonState(addButton, false, "", getPrimaryActionLabel());
+        }
+    });
+
+    testButton?.addEventListener("click", () => {
+        if (!(testButton instanceof HTMLButtonElement)) return;
+        setButtonState(testButton, true, "Testing...", "Test Connection");
+        updateTestFeedback("");
+        modalBridge.send(CHANNELS.test, collectFormData());
+    });
+
+    modalBridge.onMessage?.((payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (payload.channel === CHANNELS.submitReady) {
+            configureSaveInFlight = false;
+            pendingConfigureSaveScript = "";
+            setButtonState(addButton, false, "", getPrimaryActionLabel());
+            setButtonState(copyScriptSaveButton, false, "", getManualActionLabel());
+        }
+        if (payload.channel === CHANNELS.testReady) {
+            setButtonState(testButton, false, "", "Test Connection");
+        }
+        if (payload.channel === CHANNELS.testFeedback) {
+            if (configureSaveInFlight && typeof payload.data === "string" && payload.data.trim().length > 0) {
+                pendingConfigureSaveScript = buildAdminHandOffScript(payload.data);
+                void copyAdminHandOffScript(payload.data);
+                configureSaveInFlight = false;
+            }
+            updateTestFeedback(payload.data);
+        }
+    });
+
+    ["cancel-connection-btn", "close-connection-modal"].forEach((id) => {
+        const el = document.getElementById(id);
+        el?.addEventListener("click", () => modalBridge.close());
+    });
+})();
+</script>`;
+}
